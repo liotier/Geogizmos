@@ -7,10 +7,12 @@
     "test": "npm run test:inundator && npm run test:isosmfar",
     "test:inundator": "cd Inundator && node --test",
     "test:isosmfar": "cd Isosmfar && node --test",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "validate:inundator": "node Inundator/validation/reservoirs.mjs"
   },
   "devDependencies": {
     "@turf/turf": "^7.3.5",
-    "eslint": "^9.19.0"
+    "eslint": "^9.19.0",
+    "pngjs": "^7.0.0"
   }
 }

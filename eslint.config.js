@@ -38,6 +38,7 @@ const workerGlobals = {
 
 const nodeGlobals = {
     process: 'readonly',
+    Buffer: 'readonly',
     console: 'readonly',
     globalThis: 'readonly',
     URLSearchParams: 'readonly'
@@ -103,9 +104,9 @@ export default [
         },
         rules: baseRules
     },
-    // Tests (both apps) and this config file: Node + ESM
+    // Tests (both apps), validation script and this config file: Node + ESM
     {
-        files: ['**/test/**/*.js', 'eslint.config.js'],
+        files: ['**/test/**/*.js', '**/validation/*.mjs', 'eslint.config.js'],
         languageOptions: {
             ecmaVersion: 2022,
             sourceType: 'module',
