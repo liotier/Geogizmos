@@ -12,6 +12,12 @@ permissions:
 jobs:
   deploy-production:
     runs-on: ubuntu-latest
+    # Everything that pushes to gh-pages takes turns: of two simultaneous pushes, one
+    # would be rejected. `queue: max` because the default discards all but the last
+    # of the waiting jobs.
+    concurrency:
+      group: gh-pages
+      queue: max
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

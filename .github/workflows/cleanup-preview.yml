@@ -12,28 +12,37 @@ jobs:
     # and only on the claude/** branches that deploy-preview.yml deploys
     if: github.event.ref_type == 'branch' && startsWith(github.event.ref, 'claude/')
     runs-on: ubuntu-latest
+    # Everything that pushes to gh-pages takes turns: of two simultaneous pushes, one
+    # would be rejected. `queue: max` because the default discards all but the last
+    # of the waiting jobs.
+    concurrency:
+      group: gh-pages
+      queue: max
     steps:
-      - name: Compute safe branch name
-        id: extract_branch
-        run: |
-          SAFE_BRANCH=$(echo "${{ github.event.ref }}" | sed 's/[^a-zA-Z0-9-]/-/g')
-          echo "safe_branch=$SAFE_BRANCH" >> $GITHUB_OUTPUT
-
       - name: Check out gh-pages
         uses: actions/checkout@v4
         with:
           ref: gh-pages
           fetch-depth: 1
 
-      - name: Remove the deleted branch's preview directory
+      - name: Remove the deleted branch's preview
+        env:
+          BRANCH: ${{ github.event.ref }}
         run: |
-          TARGET="preview/${{ steps.extract_branch.outputs.safe_branch }}"
-          if [ -d "$TARGET" ]; then
-            git rm -r --quiet "$TARGET"
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git commit -m "Remove preview for deleted branch ${{ github.event.ref }}"
-            git push
-          else
-            echo "No preview directory for ${{ github.event.ref }} - nothing to clean up"
+          # Same name as in deploy-preview.yml
+          SAFE_BRANCH=$(echo "$BRANCH" | sed 's/[^a-zA-Z0-9-]/-/g')
+          TARGET="preview/$SAFE_BRANCH"
+          if [ ! -d "$TARGET" ]; then
+            echo "No preview directory for $BRANCH - nothing to clean up"
+            exit 0
           fi
+
+          git rm -r --quiet "$TARGET"
+          # One line per preview in the index page
+          sed -i "\|<span class=\"branch\">$SAFE_BRANCH</span>|d" preview/index.html
+          git add preview/index.html
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "Remove preview for deleted branch $BRANCH"
+          git push
