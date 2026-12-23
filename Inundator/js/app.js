@@ -32,12 +32,16 @@ export class InundatorApp {
 
     // Worker
     floodWorker = null;
+    jobId = 0; // Incremented whenever a computation starts or is abandoned
+    isComputing = false;
 
     // UI state
     safetyMargin = CONFIG.dam.defaultSafetyMargin;
     maxWaterLevel = null; // Actual flood water-level elevation, reported by the worker
     damLevel = null; // Actual dam crest elevation used by the flood algorithm, reported by the worker
     searchTimeout = null;
+    hideStatusTimeout = null;
+    messageTimeout = null;
     currentBufferKm = CONFIG.dem.bufferKm; // Track current DEM buffer size
     currentBounds = null; // Track current DEM bounds [west, south, east, north]
     downstreamRejectionCount = 0; // Track consecutive downstream rejections
@@ -99,8 +103,7 @@ export class InundatorApp {
         this.floodWorker.addEventListener('message', (e) => {
             if (e.data.error) {
                 console.error('Worker error:', e.data.error);
-                this.showMessage('Flood computation error: ' + e.data.error, 'error');
-                this.hideStatus();
+                this.failComputation(e.data.error);
             } else if (e.data.debug) {
                 console.log('%c[Worker] ' + e.data.debug, 'color: blue');
             } else if (e.data.progress !== undefined) {
@@ -113,14 +116,13 @@ export class InundatorApp {
             } else if (e.data.needMoreDEM) {
                 this.handleDEMExpansionRequest(e.data);
             } else if (e.data.flooded) {
-                this.onFloodFillComplete(e.data.flooded, e.data.barriers, e.data.maxWaterLevel, e.data.damLevel);
+                this.onFloodFillComplete(e.data);
             }
         });
 
         this.floodWorker.addEventListener('error', (e) => {
             console.error('Flood worker error:', e.message, e);
-            this.showMessage('Flood computation crashed: ' + e.message, 'error');
-            this.hideStatus();
+            this.failComputation('Flood computation crashed: ' + e.message);
         });
     }
 
@@ -338,10 +340,12 @@ export class InundatorApp {
 
         this.calculateCrestElevation();
 
-        this.showMessage('Dam line created. Adjust parameters and click "Compute inundation"', 'info');
+        this.showMessage('Dam line created. Click "Compute inundation" to fill the valley.', 'info');
     }
 
     clearDam() {
+        this.cancelComputation();
+        this.floodPolygon = null;
         this.damPoints = [];
         this.damLine = null;
         this.crestElevation = null;
@@ -380,9 +384,28 @@ export class InundatorApp {
         }
     }
 
+    // Abandon the running computation, if any: whatever it still awaits is stale
+    cancelComputation() {
+        this.jobId++;
+        if (!this.isComputing) return;
+
+        this.isComputing = false;
+        this.initWorker(); // The worker can't be interrupted, only replaced
+        this.hideStatus();
+    }
+
+    failComputation(text, type = 'error') {
+        this.isComputing = false;
+        this.showMessage(text, type);
+        this.hideStatus();
+    }
+
     // Inundation computation
     async computeInundation() {
         if (!this.damLine) return;
+
+        this.cancelComputation();
+        const job = this.jobId;
 
         // Track computation start time
         this.computationStartTime = Date.now();
@@ -396,16 +419,18 @@ export class InundatorApp {
         // Calculate crest elevation if not already set
         if (!this.crestElevation) {
             await this.calculateCrestElevation();
+            if (job !== this.jobId) return;
         }
 
         if (!this.crestElevation) {
-            this.showMessage('Please wait for crest elevation calculation or enter manually', 'warning');
+            this.showMessage('Elevation data for the dam line could not be loaded. Please try again.', 'warning');
             return;
         }
 
         // Reset buffer to initial size for new computation
         this.currentBufferKm = CONFIG.dem.bufferKm;
 
+        this.isComputing = true;
         this.updateProgress(0);
         this.showStatus('Fetching elevation data...');
 
@@ -416,8 +441,9 @@ export class InundatorApp {
             this.showStatus('Loading terrain data...');
             const demData = await this.elevationService.fetchDEMData(bounds, (progress) => {
                 // DEM fetch owns the first 40% of the overall bar
-                this.updateProgress(progress * 0.4);
+                if (job === this.jobId) this.updateProgress(progress * 0.4);
             }, this.originTileBounds);
+            if (job !== this.jobId) return;
             this.demData = demData;
 
             // Store origin tile bounds from first fetch
@@ -429,9 +455,9 @@ export class InundatorApp {
             await this.runFloodFill(demData);
 
         } catch (error) {
+            if (job !== this.jobId) return;
             console.error('Inundation computation error:', error);
-            this.showMessage('Failed to compute inundation: ' + error.message, 'error');
-            this.hideStatus();
+            this.failComputation('Failed to compute inundation: ' + error.message);
         }
     }
 
@@ -451,6 +477,9 @@ export class InundatorApp {
                 maxReservoirAreaKm2: CONFIG.flood.maxReservoirAreaKm2,
                 edgeProximityThreshold: CONFIG.flood.edgeProximityThreshold,
                 layerCheckInterval: CONFIG.flood.layerCheckInterval,
+                belowFootMarginM: CONFIG.flood.belowFootMarginM,
+                downstreamCells: CONFIG.flood.downstreamCells,
+                leakAreaKm2: CONFIG.flood.leakAreaKm2,
                 progressUpdateInterval: CONFIG.performance.progressUpdateInterval,
                 maxDebugMessages: CONFIG.performance.maxWorkerDebugMessages,
                 safetyMargin: CONFIG.dam.floodSafetyMarginM,
@@ -467,6 +496,7 @@ export class InundatorApp {
     }
 
     async handleDEMExpansionRequest(data) {
+        const job = this.jobId;
         console.log(`DEM expansion requested at ${data.currentSize} cells (iteration ${data.iterations})`);
 
         // Store resume state for continuation after expansion
@@ -483,8 +513,7 @@ export class InundatorApp {
 
             if (this.downstreamRejectionCount >= 3) {
                 console.error('No upstream reservoir found after 3 attempts - only downstream flow detected');
-                this.showMessage('No viable upstream reservoir at this location - water flows downstream only', 'error');
-                this.hideStatus();
+                this.failComputation('No viable upstream reservoir at this location - water flows downstream only');
                 return;
             }
         } else {
@@ -512,8 +541,7 @@ export class InundatorApp {
 
         if (boundsWidth > CONFIG.dem.maxBufferKm * 2 || boundsHeight > CONFIG.dem.maxBufferKm * 2) {
             console.warn('Already at maximum buffer size, cannot expand further');
-            this.showMessage('Lake reached maximum computable extent', 'warning');
-            this.hideStatus();
+            this.failComputation('Lake reached maximum computable extent', 'warning');
             return;
         }
 
@@ -528,8 +556,9 @@ export class InundatorApp {
             this.currentBounds = bounds; // Update tracked bounds
 
             const demData = await this.elevationService.fetchDEMData(bounds, (progress) => {
-                this.updateProgress(progress * 0.4);
+                if (job === this.jobId) this.updateProgress(progress * 0.4);
             }, this.originTileBounds);
+            if (job !== this.jobId) return;
             this.demData = demData;
 
             // Restart flooding with expanded DEM
@@ -537,13 +566,14 @@ export class InundatorApp {
             await this.runFloodFill(demData);
 
         } catch (error) {
+            if (job !== this.jobId) return;
             console.error('DEM expansion error:', error);
-            this.showMessage('Failed to expand terrain data: ' + error.message, 'error');
-            this.hideStatus();
+            this.failComputation('Failed to expand terrain data: ' + error.message);
         }
     }
 
-    onFloodFillComplete(floodedCells, barrierCells, maxWaterLevel, damLevel) {
+    onFloodFillComplete({ flooded: floodedCells, barriers: barrierCells, maxWaterLevel, damLevel, dam }) {
+        this.isComputing = false;
         this.updateProgress(1);
         this.showStatus('Creating flood polygon...');
 
@@ -574,7 +604,8 @@ export class InundatorApp {
                 this.demData,
                 this.damLine,
                 this.maxWaterLevel,
-                elapsedSeconds
+                elapsedSeconds,
+                dam
             );
 
             this.displayStatistics(stats);
@@ -582,9 +613,24 @@ export class InundatorApp {
             document.getElementById('export-png').disabled = false;
             document.getElementById('export-geojson').disabled = false;
 
-            this.showMessage('Inundation computed successfully', 'success');
+            // The worker extends the dam until it meets higher ground, which may lead it
+            // across a deeper valley than the one the user meant to close
+            if (dam.heightM > dam.drawnHeightM + CONFIG.flood.belowFootMarginM) {
+                this.showMessage(
+                    `This lake needs a dam ${dam.heightM.toFixed(0)} m high, against ${dam.drawnHeightM.toFixed(0)} m for the line you drew: ` +
+                    `closing the valley took a ${(dam.extensionM / 1000).toFixed(1)} km extension across lower ground. ` +
+                    'For a smaller dam, place both ends at similar elevations.',
+                    'warning'
+                );
+            } else {
+                this.showMessage('Inundation computed successfully', 'success');
+            }
         } else {
-            this.showMessage('No flooding detected - check crest elevation', 'warning');
+            this.showMessage(
+                `No flooding: the ground beside the dam isn't below the water level (${maxWaterLevel.toFixed(0)} m). ` +
+                'Draw the line across the valley floor, with both ends on the slopes.',
+                'warning'
+            );
         }
 
         this.hideStatus();
@@ -596,6 +642,7 @@ export class InundatorApp {
         document.getElementById('stat-area').textContent = formatted.area;
         document.getElementById('stat-volume').textContent = formatted.volume;
         document.getElementById('stat-depth').textContent = formatted.maxDepth;
+        document.getElementById('stat-dam-height').textContent = formatted.damHeight;
         document.getElementById('stat-dam-length').textContent = formatted.damLength;
         document.getElementById('stat-avg-depth').textContent = formatted.avgDepth;
         document.getElementById('stat-elapsed-time').textContent = formatted.elapsedTime || '-';
@@ -637,6 +684,8 @@ export class InundatorApp {
             volume: document.getElementById('stat-volume').textContent,
             maxDepth: document.getElementById('stat-depth').textContent,
             avgDepth: document.getElementById('stat-avg-depth').textContent,
+            damHeight: document.getElementById('stat-dam-height').textContent,
+            damLength: document.getElementById('stat-dam-length').textContent,
             exportDate: new Date().toISOString()
         };
 
@@ -651,12 +700,14 @@ export class InundatorApp {
 
     // UI helpers
     showStatus(text) {
+        clearTimeout(this.hideStatusTimeout);
         this.statusTextEl.textContent = text;
         this.statusEl.classList.add('active');
     }
 
     hideStatus() {
-        setTimeout(() => {
+        clearTimeout(this.hideStatusTimeout);
+        this.hideStatusTimeout = setTimeout(() => {
             this.statusEl.classList.remove('active');
         }, 500);
     }
@@ -682,9 +733,11 @@ export class InundatorApp {
         div.textContent = text;
         this.messagesEl.appendChild(div);
 
-        setTimeout(() => {
+        // Warnings and errors carry advice, which takes longer to read
+        clearTimeout(this.messageTimeout);
+        this.messageTimeout = setTimeout(() => {
             this.messagesEl.innerHTML = '';
-        }, 5000);
+        }, type === 'error' || type === 'warning' ? 20000 : 5000);
     }
 }
 
