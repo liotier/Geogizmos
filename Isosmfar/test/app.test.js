@@ -130,6 +130,21 @@ test('processOverpassFilter only touches unquoted colon keys within brackets', (
     );
 });
 
+test('processOverpassFilter leaves conditions it does not understand for Overpass to explain', () => {
+    const { app } = createApp();
+    assert.equal(app.processOverpassFilter('name "Saint Denis"'), '[name "Saint Denis"]');
+    assert.equal(app.processOverpassFilter('=hospital'), '[=hospital]');
+});
+
+test('processOverpassFilter stays fast on hostile filters, which can come from a link', () => {
+    const { app } = createApp();
+    const start = Date.now();
+    for (const filter of [
+        'a' + ' '.repeat(50000) + 'b', '[' + 'a:'.repeat(25000) + ']', 'a=' + ', '.repeat(25000) + 'x', 'a~' + ',  '.repeat(20000) + 'x'
+    ]) app.processOverpassFilter(filter);
+    assert.ok(Date.now() - start < 1000);
+});
+
 // --- extractCurrentTag -------------------------------------------------
 
 test('extractCurrentTag identifies a key with no value yet', () => {

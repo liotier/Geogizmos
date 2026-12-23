@@ -114,7 +114,7 @@ export class InundatorApp {
                     this.showStatus(e.data.status);
                 }
             } else if (e.data.needMoreDEM) {
-                this.handleDEMExpansionRequest(e.data);
+                void this.handleDEMExpansionRequest(e.data); // Reports its own errors
             } else if (e.data.flooded) {
                 this.onFloodFillComplete(e.data);
             }
@@ -139,7 +139,7 @@ export class InundatorApp {
             }
 
             this.searchTimeout = setTimeout(() => {
-                this.searchLocation(query);
+                void this.searchLocation(query); // Reports its own errors
             }, CONFIG.geocoding.searchDebounce);
         });
 
@@ -159,7 +159,7 @@ export class InundatorApp {
 
         // Actions
         document.getElementById('compute-btn').addEventListener('click', () => {
-            this.computeInundation();
+            void this.computeInundation(); // Reports its own errors
         });
 
         document.getElementById('export-png').addEventListener('click', () => {
@@ -338,7 +338,7 @@ export class InundatorApp {
         document.getElementById('clear-dam-btn').disabled = false;
         document.getElementById('compute-btn').disabled = false;
 
-        this.calculateCrestElevation();
+        void this.calculateCrestElevation(); // Reports its own errors
 
         this.showMessage('Dam line created. Click "Compute inundation" to fill the valley.', 'info');
     }

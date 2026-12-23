@@ -11,7 +11,6 @@
  * the valleys empty. Each dam line crosses the valley at the site of the real dam,
  * with both ends at the published water level plus the 1 m freeboard.
  */
-import { createContext, Script } from 'node:vm';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -66,23 +65,22 @@ class NodeElevationService extends ElevationService {
     }
 }
 
-function createWorker() {
-    let handler;
-    const self = { postMessage: null, addEventListener: (type, listener) => { handler = listener; } };
-    new Script(readFileSync(path.join(here, '../js/workers/flood-worker.js'), 'utf8')).runInContext(createContext({ self }));
-    return (data) => {
-        const posted = [];
-        self.postMessage = (message) => posted.push(message);
-        handler({ data });
-        return posted.at(-1);
-    };
+// The worker finds its usual interface in `self`, and runs in this thread
+let handleMessage;
+globalThis.self = { postMessage: null, addEventListener: (type, listener) => { handleMessage = listener; } };
+await import('../js/workers/flood-worker.js');
+
+function runWorker(data) {
+    const posted = [];
+    globalThis.self.postMessage = (message) => posted.push(message);
+    handleMessage({ data });
+    return posted.at(-1);
 }
 
 /** Same sequence as InundatorApp.computeInundation and handleDEMExpansionRequest */
 async function computeLake(coordinates) {
     const damLine = turf.lineString(coordinates);
     const elevation = new NodeElevationService();
-    const worker = createWorker();
     const config = { ...CONFIG.flood, safetyMargin: CONFIG.dam.floodSafetyMarginM, noDataValue: CONFIG.dem.noDataValue };
 
     let bufferKm = CONFIG.dem.bufferKm;
@@ -94,7 +92,7 @@ async function computeLake(coordinates) {
         const demData = await elevation.fetchDEMData(bounds, null, origin);
         origin ??= demData.tileBounds;
 
-        const result = worker({ demData, damCells: DamGeometry.getDamCells(damLine, demData), config, resumeState });
+        const result = runWorker({ demData, damCells: DamGeometry.getDamCells(damLine, demData), config, resumeState });
         if (result.error) throw new Error(result.error);
         if (!result.needMoreDEM) return { ...result, demData };
 
