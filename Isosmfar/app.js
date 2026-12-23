@@ -12,14 +12,13 @@ const CONFIG = {
     OVERPASS_API_URL: 'https://overpass-api.de/api/interpreter',
     OVERPASS_TIMEOUT: 30,
     NOMINATIM_API_URL: 'https://nominatim.openstreetmap.org/search',
+    NOMINATIM_LOOKUP_URL: 'https://nominatim.openstreetmap.org/lookup',
 
     // Retry Configuration
     MAX_RETRIES: 3,
     RETRY_DELAYS: [1000, 2000, 4000], // Exponential backoff in ms
 
     // WebGL Configuration (optimized for mobile to prevent context loss)
-    MAX_FEATURES: isMobile ? 1000 : 5000,
-    TEXTURE_SIZE: isMobile ? 64 : 128,
     WEBGL_CONTEXT_OPTIONS: {
         alpha: true,
         antialias: !isMobile, // Disable antialiasing on mobile to save memory
@@ -30,6 +29,7 @@ const CONFIG = {
     // Visualization Defaults
     DEFAULT_RADIUS_PERCENT: 0.12, // 12% of area characteristic dimension
     MIN_DISTANCE_KM: 0.01, // 10 meters
+    MIN_DISTANCE_LIMIT_KM: 0.05, // Upper end of the radius slider for the smallest areas
     MAX_VORONOI_COALESCE_KM: 20,
     DEFAULT_TRANSPARENCY: 0.5,
     DEFAULT_IDW_POWER: 2.0,
@@ -42,9 +42,6 @@ const CONFIG = {
     ERROR_MESSAGE_TIMEOUT_MS: 9000, // Errors stay up longer, especially valuable on mobile
     STATUS_HIDE_DELAY_MS: 1000,
     SLIDER_THROTTLE_MS: 16, // ~60fps
-
-    // Color Interpolation
-    PALETTE_INTERPOLATION_STEPS: 17,
 
     // Local Storage Keys
     STORAGE_PREFIX: 'isosmfar_',
@@ -60,6 +57,7 @@ const CONFIG = {
     DB_NAME: 'isosmfar_cache',
     DB_VERSION: 1,
     CACHE_STORE_NAME: 'overpass_results',
+    CACHE_KEY_PREFIX: 'overpass2_', // Under 'overpass_', failed queries were stored as empty results
     CACHE_MAX_AGE_DAYS: 7
 };
 
@@ -143,6 +141,20 @@ function throttle(func, wait) {
 }
 
 /**
+ * An error that would only happen again, so not worth a retry
+ */
+class PermanentError extends Error {}
+
+/**
+ * Distance for display: metres below 1 km, then one decimal below 10 km
+ */
+function formatDistance(km) {
+    if (km < 1) return `${Math.round(km * 1000)} m`;
+    if (km < 10) return `${Number(km.toFixed(1))} km`;
+    return `${Math.round(km)} km`;
+}
+
+/**
  * Retries an async function with exponential backoff
  * @param {Function} fn - Async function to retry
  * @param {number} maxRetries - Maximum number of retry attempts
@@ -155,6 +167,7 @@ async function retryWithBackoff(fn, maxRetries = CONFIG.MAX_RETRIES, delays = CO
         try {
             return await fn();
         } catch (error) {
+            if (error instanceof PermanentError) throw error;
             lastError = error;
             if (attempt < maxRetries) {
                 const delay = delays[Math.min(attempt, delays.length - 1)];
@@ -216,7 +229,7 @@ const urlState = {
         return params.toString();
     },
 
-    // Keys that are always numeric/boolean; everything else (area, query,
+    // Keys that are always numeric/boolean; everything else (area, osm, query,
     // mode, palette, basemap) is kept as a plain string even if its value
     // happens to look like a number or "true"/"false" (e.g. an area
     // literally named "2000" must round-trip as text, not a number).
@@ -233,8 +246,8 @@ const urlState = {
         const params = new URLSearchParams(hash);
         const state = {};
         for (const [key, value] of params.entries()) {
-            if (this.NUMERIC_KEYS.has(key) && value !== '' && !Number.isNaN(Number(value))) {
-                state[key] = Number.parseFloat(value);
+            if (this.NUMERIC_KEYS.has(key)) {
+                if (value !== '' && Number.isFinite(Number(value))) state[key] = Number(value);
             } else if (this.BOOLEAN_KEYS.has(key)) {
                 state[key] = value === 'true';
             } else {
@@ -275,6 +288,7 @@ class CacheDB {
 
             request.onsuccess = () => {
                 this.db = request.result;
+                this.deleteExpired();
                 resolve(this.db);
             };
 
@@ -286,6 +300,25 @@ class CacheDB {
                 }
             };
         });
+    }
+
+    /**
+     * Expired entries would otherwise stay forever, unless the same query is run again
+     */
+    deleteExpired() {
+        try {
+            const maxAge = CONFIG.CACHE_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
+            const store = this.db.transaction([CONFIG.CACHE_STORE_NAME], 'readwrite').objectStore(CONFIG.CACHE_STORE_NAME);
+            const request = store.index('timestamp').openCursor(IDBKeyRange.upperBound(Date.now() - maxAge));
+            request.onsuccess = () => {
+                const cursor = request.result;
+                if (!cursor) return;
+                cursor.delete();
+                cursor.continue();
+            };
+        } catch (e) {
+            console.warn('Cache cleanup error:', e);
+        }
     }
 
     async get(key) {
@@ -309,7 +342,7 @@ class CacheDB {
                     const age = Date.now() - result.timestamp;
                     const maxAge = CONFIG.CACHE_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
                     if (age > maxAge) {
-                        this.delete(key); // Clean up expired entry
+                        void this.delete(key); // Clean up expired entry
                         resolve(null);
                     } else {
                         resolve(result.data);
@@ -392,7 +425,10 @@ class IsosmfarApp {
         // Core State
         // =================================================================
         this.map = null;
-        this.selectedArea = null;
+        this.selectedArea = null;      // Nominatim result
+        this.selectedAreaText = null;  // Content of the area field that selectedArea stands for
+        this.sharedArea = null;        // {id, text} from the URL. Older links have no id
+        this.isReady = false;          // Set once the state has been restored
         this.lastResults = null;
         this.searchTimeout = null;
 
@@ -459,6 +495,8 @@ class IsosmfarApp {
         // =================================================================
         this.draggingCursor = null;
         this.sliderRefs = {}; // type -> {cursor, track}, populated by initSlider()
+        this.messageTimer = null;
+        this.statusTimer = null;
         this.voronoiUpdateTimer = null;
 
         // Create throttled visualization update for slider drag performance
@@ -473,6 +511,7 @@ class IsosmfarApp {
         // Current palette selection (loaded from storage or default)
         this.currentPalette = storage.get(CONFIG.STORAGE_KEYS.PALETTE, 'blue');
 
+        this.sanitizeState();
         this.init();
     }
 
@@ -502,17 +541,31 @@ class IsosmfarApp {
             // Show mobile optimization info
             if (isMobile) {
                 console.log('Mobile device detected - using optimized settings:');
-                console.log(`- Max features: ${CONFIG.MAX_FEATURES} (reduced from 5000)`);
-                console.log(`- Texture size: ${CONFIG.TEXTURE_SIZE}x${CONFIG.TEXTURE_SIZE} (reduced from 128x128)`);
                 console.log('- Antialiasing disabled');
                 console.log('Tip: Use smaller areas or simpler queries to avoid memory issues');
             }
 
             // Restore UI to match loaded state
             this.restoreUIFromState();
+            this.isReady = true;
             // Auto-execute query if URL has area and query
             this.autoExecuteFromURL();
         });
+    }
+
+    /**
+     * Links and stored preferences can hold values that no longer exist, or never did
+     */
+    sanitizeState() {
+        if (!['distance', 'density', 'idw', 'heat'].includes(this.visualizationMode)) this.visualizationMode = 'distance';
+        if (!Object.hasOwn(this.colorPalettes, this.currentPalette)) this.currentPalette = 'blue';
+        if (!['standard', 'humanitarian', 'carto-light'].includes(this.currentBasemap)) this.currentBasemap = 'standard';
+
+        const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+        this.transparency = clamp(this.transparency, 0, 1);
+        this.idwPower = clamp(this.idwPower, 1, 5);
+        this.heatBandwidth = clamp(this.heatBandwidth, 0.1, 1);
+        this.voronoiCoalesceKm = clamp(this.voronoiCoalesceKm, 0, CONFIG.MAX_VORONOI_COALESCE_KM);
     }
 
     /**
@@ -526,7 +579,7 @@ class IsosmfarApp {
         this.loadedFromURL = !!(urlParams.area && urlParams.query);
 
         // Store initial map position for initMap() to use
-        this.initialMapCenter = urlParams.lat !== undefined && urlParams.lng !== undefined
+        this.initialMapCenter = Math.abs(urlParams.lat) <= 90 && urlParams.lng !== undefined
             ? [urlParams.lng, urlParams.lat]
             : null;
         this.initialMapZoom = urlParams.zoom !== undefined ? urlParams.zoom : null;
@@ -560,9 +613,15 @@ class IsosmfarApp {
             this.voronoiCoalesceKm = urlParams.coalesce;
         }
 
+        this.sanitizeState();
+
         // Restore area and query inputs
         if (urlParams.area) {
             document.getElementById('area').value = urlParams.area;
+            this.sharedArea = {
+                id: /^[NWR]\d+$/.test(urlParams.osm) ? urlParams.osm : null,
+                text: urlParams.area.trim()
+            };
         }
         if (urlParams.query) {
             document.getElementById('query').value = urlParams.query;
@@ -586,7 +645,7 @@ class IsosmfarApp {
         if (urlParams.area && urlParams.query) {
             // Small delay to ensure all initialization is complete
             setTimeout(() => {
-                this.generate();
+                void this.generate(); // Reports its own errors
             }, 200);
         }
     }
@@ -683,14 +742,19 @@ class IsosmfarApp {
      * Save current state to both URL and localStorage
      */
     saveState() {
-        // Don't save state if map isn't loaded yet
-        if (!this.map || !this.map.loaded()) {
+        // The URL still holds the state to restore
+        if (!this.isReady) {
             return;
         }
 
-        // Get current map position
+        // Get current map position. While the map flies to a new area there isn't any
+        // worth sharing: a link without position shows the whole area.
         const center = this.map.getCenter();
-        const zoom = this.map.getZoom();
+        const position = this.map.isMoving() ? {} : {
+            lat: center.lat.toFixed(4),
+            lng: center.lng.toFixed(4),
+            zoom: this.map.getZoom().toFixed(2)
+        };
 
         const state = {
             mode: this.visualizationMode,
@@ -702,15 +766,16 @@ class IsosmfarApp {
             heatBandwidth: this.heatBandwidth,
             voronoi: this.showVoronoiBorders,
             coalesce: this.voronoiCoalesceKm,
-            lat: center.lat.toFixed(4),
-            lng: center.lng.toFixed(4),
-            zoom: zoom.toFixed(2)
+            ...position
         };
 
         // Add area and query if present
         const area = document.getElementById('area').value;
         const query = document.getElementById('query').value;
         if (area) state.area = area;
+        // Many places share a name: the OSM object tells which one this is
+        const areaId = this.getAreaId(area.trim());
+        if (areaId) state.osm = areaId;
         if (query) state.query = query;
 
         // Save to URL
@@ -777,7 +842,10 @@ class IsosmfarApp {
                 voronoiControls.classList.remove('active');
             }
 
+            // Only computed on demand
+            if (this.showVoronoiBorders && !this.voronoiGeoJSON) this.recomputeVoronoi();
             this.updateVoronoiOverlay();
+            this.saveState();
         });
     }
 
@@ -929,14 +997,18 @@ class IsosmfarApp {
         canvas.addEventListener('webglcontextlost', (event) => {
             event.preventDefault();
             console.error('WebGL context lost!');
-            this.showMessage('WebGL context lost - this can happen on mobile due to memory constraints. Try reloading.', 'error');
-            this.showStatus('❌ WebGL context lost - try reloading');
+            this.gradientFieldLayer = null;
+            this.showStatus('❌ WebGL context lost - try reloading if the map does not come back');
         }, false);
 
-        canvas.addEventListener('webglcontextrestored', () => {
+        // MapLibre rebuilds its own layers after a context loss, but not custom ones
+        this.map.on('webglcontextrestored', () => {
             console.log('WebGL context restored');
-            this.showStatus('WebGL context restored');
-        }, false);
+            this.map.once('style.load', () => {
+                if (this.lastResults) this.renderResults(this.lastResults.features, this.lastResults.boundary);
+                this.hideStatus();
+            });
+        });
 
         this.map.addControl(new maplibregl.NavigationControl());
 
@@ -1073,6 +1145,8 @@ class IsosmfarApp {
             // Round to appropriate precision based on scale
             if (this.maxDistanceKm < 1) {
                 this.maxDistanceKm = Math.round(this.maxDistanceKm * 100) / 100;
+            } else if (this.maxDistanceKm < 10) {
+                this.maxDistanceKm = Math.round(this.maxDistanceKm * 10) / 10;
             } else {
                 this.maxDistanceKm = Math.round(this.maxDistanceKm);
             }
@@ -1189,14 +1263,7 @@ class IsosmfarApp {
     }
 
     updateSliderValues() {
-        // Display distance with appropriate units
-        let distanceText;
-        if (this.maxDistanceKm < 1) {
-            distanceText = `${Math.round(this.maxDistanceKm * 1000)} m`;
-        } else {
-            distanceText = `${Math.round(this.maxDistanceKm)} km`;
-        }
-        document.getElementById('distance-value').textContent = distanceText;
+        document.getElementById('distance-value').textContent = formatDistance(this.maxDistanceKm);
         document.getElementById('transparency-value').textContent = `${Math.round(this.transparency * 100)}%`;
     }
 
@@ -1225,15 +1292,21 @@ class IsosmfarApp {
         }, CONFIG.VORONOI_UPDATE_DEBOUNCE_MS);
     }
 
+    getFieldSettings() {
+        return {
+            mode: this.visualizationMode,
+            radiusKm: this.maxDistanceKm,
+            opacity: this.transparency,
+            idwPower: this.idwPower,
+            heatBandwidth: this.heatBandwidth,
+            palette: this.interpolatedPalettes[this.currentPalette]
+        };
+    }
+
     updateVisualization() {
         if (!this.gradientFieldLayer) return;
 
-        this.gradientFieldLayer.maxDistanceKm = this.maxDistanceKm;
-        this.gradientFieldLayer.transparency = this.transparency;
-        this.gradientFieldLayer.currentPalette = this.currentPalette;
-        this.gradientFieldLayer.visualizationMode = this.visualizationMode;
-        this.gradientFieldLayer.idwPower = this.idwPower;
-        this.gradientFieldLayer.heatBandwidth = this.heatBandwidth;
+        this.gradientFieldLayer.update(this.getFieldSettings());
         this.map.triggerRepaint();
     }
 
@@ -1282,7 +1355,7 @@ class IsosmfarApp {
             }
 
             this.searchTimeout = setTimeout(() => {
-                this.searchArea(query);
+                void this.searchArea(query); // Reports its own errors
             }, CONFIG.SEARCH_DEBOUNCE_MS);
         });
 
@@ -1302,7 +1375,7 @@ class IsosmfarApp {
             }
 
             this.querySearchTimeout = setTimeout(() => {
-                this.searchQueryTags(tagInfo, cursorPos);
+                void this.searchQueryTags(tagInfo, cursorPos); // Handles its own errors
             }, 300);
         });
 
@@ -1401,9 +1474,65 @@ class IsosmfarApp {
 
     selectArea(area) {
         this.selectedArea = area;
-        document.getElementById('area').value = area.display_name.split(',')[0];
+        this.selectedAreaText = area.display_name.split(',')[0].trim();
+        document.getElementById('area').value = this.selectedAreaText;
         this.hideDropdown();
+        this.fitArea(area);
+    }
 
+    /**
+     * Identify an area by its OSM object, in Nominatim's notation: R12345 for a
+     * relation, W12345 for a way, N12345 for a node
+     * @param {string} text - Content of the area field
+     * @returns {string|null} null if the text doesn't match a known area
+     */
+    getAreaId(text) {
+        if (this.selectedArea && text === this.selectedAreaText) {
+            const { osm_type: type, osm_id: id } = this.selectedArea;
+            return type && id ? type[0].toUpperCase() + id : null;
+        }
+        return text === this.sharedArea?.text ? this.sharedArea.id : null;
+    }
+
+    /**
+     * Find the area that the area field stands for: the one already selected, the one
+     * identified by a shared link, or else the best match for the text
+     * @param {string} text - Content of the area field
+     */
+    async resolveArea(text) {
+        if (this.selectedArea && text === this.selectedAreaText) return;
+
+        const queryNominatim = (url) => retryWithBackoff(async () => {
+            const response = await fetch(`${url}&format=jsonv2&polygon_geojson=1`);
+            if (!response.ok) {
+                throw new Error(`Nominatim API error: ${response.status} ${response.statusText}`);
+            }
+            return await response.json();
+        });
+
+        let areas = [];
+        const sharedId = this.getAreaId(text);
+        if (sharedId) {
+            areas = await queryNominatim(`${CONFIG.NOMINATIM_LOOKUP_URL}?osm_ids=${encodeURIComponent(sharedId)}`);
+        }
+        // The object may have been deleted since the link was shared
+        if (areas.length === 0) {
+            areas = await queryNominatim(`${CONFIG.NOMINATIM_API_URL}?q=${encodeURIComponent(text)}&limit=1`);
+        }
+        if (areas.length === 0) {
+            throw new Error('Area not found');
+        }
+
+        this.selectedArea = areas[0];
+        this.selectedAreaText = text;
+
+        // A shared link comes with its own map position, for its own area
+        const hasPosition = this.initialMapCenter && text === this.sharedArea?.text;
+        this.initialMapCenter = null;
+        if (!hasPosition) this.fitArea(this.selectedArea);
+    }
+
+    fitArea(area) {
         if (area.boundingbox) {
             const bounds = [
                 [Number.parseFloat(area.boundingbox[2]), Number.parseFloat(area.boundingbox[0])],
@@ -1689,20 +1818,13 @@ class IsosmfarApp {
             // Don't process these as they won't work
         }
 
-        // Auto-quote keys with special characters (like colons) if not already quoted
-        // e.g., recycling:glass=yes → "recycling:glass"=yes
-        query = query.replace(/\b([a-zA-Z_][a-zA-Z0-9_:]*:[a-zA-Z0-9_:]+)(?=\s*[=!~])/g, '"$1"');
-
-        // Handle multiple conditions with 'and' or comma (but only if not already bracketed)
         if (!query.includes('[')) {
-            if (query.includes(' and ')) {
-                const parts = query.split(' and ').map(p => p.trim());
-                return parts.map(part => `[${part}]`).join('');
-            } else if (query.includes(', ')) {
-                const parts = query.split(', ').map(p => p.trim());
-                return parts.map(part => `[${part}]`).join('');
-            }
+            return this.splitConditions(query).map(condition => `[${this.quoteCondition(condition)}]`).join('');
         }
+
+        // Auto-quote keys with special characters (like colons) if not already quoted
+        // e.g., [recycling:glass=yes] → ["recycling:glass"=yes]
+        query = query.replace(/(?<!["\w:])[a-z_][\w:]*(?=\s*[=!~])/gi, key => (key.includes(':') ? `"${key}"` : key));
 
         // Check if the query starts with [ and ends with ]
         const hasOuterBrackets = query.startsWith('[') && query.endsWith(']');
@@ -1711,12 +1833,58 @@ class IsosmfarApp {
             // Already properly bracketed - use as-is
             return query;
         } else {
-            // No outer brackets or partial brackets - wrap the whole thing
+            // Partial brackets - wrap the whole thing
             return `[${query}]`;
         }
     }
 
+    /**
+     * Split "a=b and c=d" or "a=b, c=d" into conditions. Separators between quotes
+     * don't count, nor does a comma without a space unless a condition follows, so
+     * that opening_hours=08:00-12:00,14:00-18:00 stays in one piece.
+     */
+    splitConditions(query) {
+        const separator = /\sand\s|,\s|,(?=!?["\w:.-]+!?[=~])/gi;
+        const masked = query.replace(/"[^"]*"/g, quoted => '_'.repeat(quoted.length));
+
+        const conditions = [];
+        let start = 0;
+        for (const match of masked.matchAll(separator)) {
+            conditions.push(query.slice(start, match.index));
+            start = match.index + match[0].length;
+        }
+        conditions.push(query.slice(start));
+        return conditions.map(condition => condition.trim()).filter(Boolean);
+    }
+
+    /**
+     * Quote what Overpass wouldn't accept bare in a condition: name=Saint Denis
+     * becomes name="Saint Denis"
+     */
+    quoteCondition(condition) {
+        const [negatedKey] = /^!?(?:"[^"]*"|[^"=!~]+)/.exec(condition) ?? [''];
+        const key = negatedKey.replace('!', '').trim();
+        const rest = condition.slice(negatedKey.length).trimStart();
+        const [operator] = /^!?[=~]/.exec(rest) ?? [''];
+        const value = rest.slice(operator.length).trim();
+        if (!key || (value && !operator)) return condition; // Leave it to Overpass to explain what's wrong
+
+        const quote = (text) => {
+            if (/^(?:\w+|".*")$/.test(text)) return text;
+            return `"${text.replaceAll('\\', String.raw`\\`).replaceAll('"', String.raw`\"`)}"`;
+        };
+        const negation = condition.startsWith('!') ? '!' : '';
+        if (!operator) return negation + quote(key);
+
+        // A regular expression can be followed by ",i" to ignore case
+        const [flag] = (operator.endsWith('~') && /,\s*i$/.exec(value)) || [''];
+        return negation + quote(key) + operator + quote(value.slice(0, value.length - flag.length)) + flag;
+    }
+
     async generate() {
+        const button = document.getElementById('generate');
+        if (button.disabled) return; // The results of overlapping runs would mix
+        button.disabled = true;
         try {
             this.showStatus('Starting generation...');
             await new Promise(resolve => setTimeout(resolve, 50)); // Allow UI update
@@ -1726,6 +1894,7 @@ class IsosmfarApp {
 
             if (!rawQuery || !areaName) {
                 this.showMessage('Please enter both query and area', 'error');
+                this.hideStatus();
                 return;
             }
 
@@ -1741,35 +1910,10 @@ class IsosmfarApp {
             this.showStatus('Searching for area...');
             await new Promise(resolve => setTimeout(resolve, 50));
 
-            if (!this.selectedArea || !this.selectedArea.display_name.toLowerCase().includes(areaName.toLowerCase())) {
-                const areas = await retryWithBackoff(async () => {
-                    const response = await fetch(
-                        `${CONFIG.NOMINATIM_API_URL}?` +
-                        `format=jsonv2&q=${encodeURIComponent(areaName)}&` +
-                        `limit=1&polygon_geojson=1`
-                    );
-
-                    if (!response.ok) {
-                        throw new Error(`Nominatim API error: ${response.status} ${response.statusText}`);
-                    }
-
-                    return await response.json();
-                });
-
-                if (areas.length === 0) {
-                    throw new Error('Area not found');
-                }
-
-                this.selectedArea = areas[0];
-
-                // Check if we got the full geometry
-                if (!this.selectedArea.geojson) {
-                    console.warn('No detailed boundary geometry received, will use bounding box');
-                }
-            }
+            await this.resolveArea(areaName);
 
             const areaSelector = this.determineAreaSelector(this.selectedArea);
-            const boundary = this.selectedArea.geojson || this.makeBoundingBox(this.selectedArea.boundingbox);
+            const boundary = this.getBoundary(this.selectedArea);
 
             const areaSizeKm2 = turf.area(boundary) / 1000000;
 
@@ -1792,7 +1936,7 @@ class IsosmfarApp {
 
             // Calculate max distance limit based on area
             const previousMaxDistanceLimit = this.maxDistanceLimit;
-            this.maxDistanceLimit = Math.round(Math.sqrt(areaSizeKm2) * 0.5);
+            this.maxDistanceLimit = this.computeMaxDistanceLimit(areaSizeKm2);
 
             // Preserve values loaded from URL or set by user
             // If loaded from URL (this.loadedFromURL) or regenerating (previousMaxDistanceLimit !== null)
@@ -1801,7 +1945,7 @@ class IsosmfarApp {
                 this.maxDistanceKm = Math.max(CONFIG.MIN_DISTANCE_KM, Math.min(this.maxDistanceKm, this.maxDistanceLimit));
             } else {
                 // First generation without URL params - use default
-                const defaultDistance = this.maxDistanceLimit * CONFIG.DEFAULT_RADIUS_PERCENT;
+                const defaultDistance = Number((this.maxDistanceLimit * CONFIG.DEFAULT_RADIUS_PERCENT).toPrecision(2));
                 this.maxDistanceKm = Math.max(CONFIG.MIN_DISTANCE_KM, Math.min(defaultDistance, this.maxDistanceLimit));
             }
 
@@ -1813,7 +1957,7 @@ class IsosmfarApp {
             const percent = Math.max(0, Math.min(100, logPosition * 100));
             document.getElementById('distance-cursor').style.left = percent + '%';
             document.getElementById('distance-cursor').setAttribute('aria-valuemax', String(this.maxDistanceLimit));
-            document.getElementById('max-km-label').textContent = `${this.maxDistanceLimit} km`;
+            document.getElementById('max-km-label').textContent = formatDistance(this.maxDistanceLimit);
             this.updateSliderValues();
 
             document.getElementById('advanced-controls').style.display = 'block';
@@ -1825,8 +1969,6 @@ class IsosmfarApp {
                 density: features.length / areaSizeKm2
             });
 
-            const bounds = turf.bbox(boundary);
-
             // Store original features and boundary
             this.originalFeatures = features;
             this.areaBoundary = boundary;
@@ -1834,23 +1976,25 @@ class IsosmfarApp {
             this.showStatus('Rendering visualization...');
             await new Promise(resolve => setTimeout(resolve, 50));
 
-            // Compute Voronoi diagram in worker (non-blocking)
-            this.computeVoronoiAsync(features, bounds, boundary);
+            // Compute Voronoi diagram in worker (non-blocking), or later if it isn't shown
+            this.voronoiRequestId++; // Discard the diagram of the previous results, if still in progress
+            this.voronoiGeoJSON = null;
+            if (this.showVoronoiBorders) this.recomputeVoronoi();
 
+            this.lastResults = { features, boundary };
             try {
-                this.renderWebGL(features, boundary, bounds);
+                this.renderResults(features, boundary);
             } catch (renderError) {
                 console.error('WebGL rendering error:', renderError);
                 throw new Error('Failed to render map: ' + renderError.message);
             }
 
-            this.lastResults = { features, boundary, bounds };
+            this.saveState();
 
             document.getElementById('export-png').disabled = false;
 
             this.showStatus('✓ Complete!');
-            await new Promise(resolve => setTimeout(resolve, 1500));
-            this.hideStatus();
+            this.hideStatus(1500 + CONFIG.STATUS_HIDE_DELAY_MS);
 
         } catch (error) {
             console.error('Error in generate():', error);
@@ -1860,8 +2004,20 @@ class IsosmfarApp {
             this.showMessage(errorMsg, 'error');
 
             this.showStatus('❌ Error: ' + errorMsg);
-            setTimeout(() => this.hideStatus(), 5000);
+            this.hideStatus(5000);
+        } finally {
+            button.disabled = false;
         }
+    }
+
+    /**
+     * Upper end of the radius slider, on a scale with the area: half its
+     * characteristic dimension
+     */
+    computeMaxDistanceLimit(areaSizeKm2) {
+        const limit = Math.sqrt(areaSizeKm2) * 0.5;
+        if (limit >= 10) return Math.round(limit);
+        return Math.max(CONFIG.MIN_DISTANCE_LIMIT_KM, Number(limit.toPrecision(2)));
     }
 
     recomputeVoronoi() {
@@ -1882,8 +2038,19 @@ class IsosmfarApp {
         });
     }
 
+    /**
+     * Polygon of an area, or its bounding box when Nominatim only knows a point or a line
+     */
+    getBoundary(area) {
+        return this.isPolygonal(area.geojson) ? area.geojson : this.makeBoundingBox(area.boundingbox);
+    }
+
+    isPolygonal(geometry) {
+        return geometry?.type === 'Polygon' || geometry?.type === 'MultiPolygon';
+    }
+
     makeBoundingBox(bbox) {
-        const [minLat, maxLat, minLon, maxLon] = bbox.map(parseFloat);
+        const [minLat, maxLat, minLon, maxLon] = bbox.map(Number.parseFloat);
         return {
             type: 'Polygon',
             coordinates: [[
@@ -1899,23 +2066,24 @@ class IsosmfarApp {
     /**
      * Determine how to select the query area in Overpass QL.
      * Overpass area IDs are derived differently per OSM element type:
-     * relations use 3600000000+id, ways use 2400000000+id. Nodes (and
-     * anything else Nominatim might return) have no Overpass "area" at
-     * all, so fall back to a bounding-box filter instead.
+     * relations use 3600000000+id, ways use 2400000000+id. Nodes, open ways
+     * such as streets, and anything else Nominatim might return have no
+     * Overpass "area" at all, so fall back to a bounding-box filter instead.
      * @param {Object} area - Nominatim result (osm_type, osm_id, boundingbox)
      * @returns {{type: 'area', areaId: number} | {type: 'bbox', bbox: number[]}}
      */
     determineAreaSelector(area) {
         const osmId = Number.parseInt(area.osm_id, 10);
+        const hasArea = !area.geojson || this.isPolygonal(area.geojson);
 
-        if (area.osm_type === 'relation') {
+        if (hasArea && area.osm_type === 'relation') {
             return { type: 'area', areaId: 3600000000 + osmId };
         }
-        if (area.osm_type === 'way') {
+        if (hasArea && area.osm_type === 'way') {
             return { type: 'area', areaId: 2400000000 + osmId };
         }
 
-        // Node or unknown type - no Overpass area concept, use bbox instead
+        // No Overpass area concept, use bbox instead
         const [minLat, maxLat, minLon, maxLon] = area.boundingbox.map(Number.parseFloat);
         return { type: 'bbox', bbox: [minLat, minLon, maxLat, maxLon] }; // [south, west, north, east]
     }
@@ -1931,7 +2099,7 @@ class IsosmfarApp {
         const areaKeyPart = areaSelector.type === 'area'
             ? `area_${areaSelector.areaId}`
             : `bbox_${areaSelector.bbox.join(',')}`;
-        const cacheKey = `overpass_${areaKeyPart}_${query}`;
+        const cacheKey = `${CONFIG.CACHE_KEY_PREFIX}${areaKeyPart}_${query}`;
 
         // Try cache first
         const cachedData = await this.cache.get(cacheKey);
@@ -1961,15 +2129,17 @@ class IsosmfarApp {
             );`;
         }
 
-        // Build Overpass query
+        // Build Overpass query. The final count isn't there for its value, but as proof
+        // that the results are complete - see parseCSV()
         const overpassQuery = `
-            [out:csv(::id,::lat,::lon)][timeout:${CONFIG.OVERPASS_TIMEOUT}];
+            [out:csv(::id,::lat,::lon,::count)][timeout:${CONFIG.OVERPASS_TIMEOUT}];
             ${selectionClause}
             out center;
+            out count;
         `;
 
         // Fetch with retry logic
-        const csv = await retryWithBackoff(async () => {
+        const features = await retryWithBackoff(async () => {
             const response = await fetch(CONFIG.OVERPASS_API_URL, {
                 method: 'POST',
                 body: `data=${encodeURIComponent(overpassQuery)}`,
@@ -1978,29 +2148,56 @@ class IsosmfarApp {
                 }
             });
 
+            if (response.status === 400) {
+                throw new PermanentError(`Overpass rejected the query - ${this.parseOverpassError(await response.text()) || 'syntax error'}`);
+            }
             if (!response.ok) {
                 throw new Error(`Overpass API error: ${response.status} ${response.statusText}`);
             }
 
-            return await response.text();
+            return this.parseCSV(await response.text());
         });
 
-        // Parse results
-        const features = this.parseCSV(csv);
-
-        // Cache the results
-        await this.cache.set(cacheKey, features);
+        // Not finding anything is cheap to check again, and may result from data being fixed
+        if (features.length > 0) await this.cache.set(cacheKey, features);
 
         return features;
     }
 
+    /**
+     * Extract the messages from an Overpass error page
+     * @returns {string} Empty if there are none
+     */
+    parseOverpassError(html) {
+        const entities = { '&quot;': '"', '&#039;': "'", '&apos;': "'", '&lt;': '<', '&gt;': '>', '&amp;': '&' };
+        return [...html.matchAll(/Error<\/strong>:([^<]*)/g)]
+            .map(match => match[1].replace(/&[#\w]+;/g, entity => entities[entity] ?? entity).trim())
+            .join(' ');
+    }
+
+    /**
+     * Parse Overpass results.
+     *
+     * Overpass can report failures with a success status: as an error page, or, when it
+     * runs out of time or memory halfway, by cutting the CSV short without a word. The
+     * query therefore ends with a count, which only comes if everything went well.
+     */
     parseCSV(csv) {
         const lines = csv.trim().split('\n');
+        if (!lines[0].startsWith('@id')) {
+            throw new Error(`Overpass API error: ${this.parseOverpassError(csv) || 'unexpected response'}`);
+        }
+
         const features = [];
         const seen = new Set();
+        let isComplete = false;
 
         for (let i = 1; i < lines.length; i++) {
             const parts = lines[i].split('\t');
+            if (parts[3]?.trim()) {
+                isComplete = true;
+                continue;
+            }
             if (parts.length >= 3) {
                 const lat = Number.parseFloat(parts[1]);
                 const lon = Number.parseFloat(parts[2]);
@@ -2014,44 +2211,10 @@ class IsosmfarApp {
             }
         }
 
+        if (!isComplete) {
+            throw new PermanentError('Overpass ran out of time or memory before the end. Try a smaller area or a more selective query.');
+        }
         return features;
-    }
-
-    /**
-     * Clean up WebGL resources to prevent memory leaks
-     * Deletes textures, buffers, and programs from previous visualizations
-     */
-    cleanupWebGLResources() {
-        if (!this.gradientFieldLayer || !this.gradientFieldLayer.gl) {
-            return;
-        }
-
-        const gl = this.gradientFieldLayer.gl;
-        const layer = this.gradientFieldLayer;
-
-        try {
-            // Delete textures
-            if (layer.featuresTexture) {
-                gl.deleteTexture(layer.featuresTexture);
-                layer.featuresTexture = null;
-            }
-            if (layer.paletteTexture) {
-                gl.deleteTexture(layer.paletteTexture);
-                layer.paletteTexture = null;
-            }
-            if (layer.boundaryTexture) {
-                gl.deleteTexture(layer.boundaryTexture);
-                layer.boundaryTexture = null;
-            }
-
-            // Delete shader program
-            if (layer.program) {
-                gl.deleteProgram(layer.program);
-                layer.program = null;
-            }
-        } catch (error) {
-            console.warn('Error cleaning up WebGL resources:', error);
-        }
     }
 
     /**
@@ -2099,9 +2262,6 @@ class IsosmfarApp {
             this.querySearchTimeout = null;
         }
 
-        // Clean up WebGL resources
-        this.cleanupWebGLResources();
-
         // Release references to large objects
         this.lastResults = null;
         this.originalFeatures = null;
@@ -2109,50 +2269,12 @@ class IsosmfarApp {
         this.areaBoundary = null;
     }
 
-    /**
-     * Uniformly sample `count` items from `features` without replacement
-     * (reservoir sampling, one pass, no bias toward Overpass result order)
-     */
-    sampleFeatures(features, count) {
-        const sample = features.slice(0, count);
-        for (let i = count; i < features.length; i++) {
-            const j = Math.floor(Math.random() * (i + 1));
-            if (j < count) {
-                sample[j] = features[i];
-            }
-        }
-        return sample;
-    }
-
-    renderWebGL(features, boundary, bounds) {
-        // Clean up existing WebGL resources before creating new ones
-        this.cleanupWebGLResources();
-
-        // The GPU field shader has a hard cap on feature count (CONFIG.MAX_FEATURES).
-        // Beyond that, use a uniform random sample rather than silently taking the
-        // first N - Overpass results are spatially biased (grouped by type/location),
-        // so truncating produces a visibly wrong field. The point layer below still
-        // renders every feature regardless of this cap.
-        let fieldFeatures = features;
-        if (features.length > CONFIG.MAX_FEATURES) {
-            fieldFeatures = this.sampleFeatures(features, CONFIG.MAX_FEATURES);
-            this.showMessage(
-                `Gradient uses a random sample of ${CONFIG.MAX_FEATURES.toLocaleString()} of ${features.length.toLocaleString()} features (all points are shown)`,
-                'info'
-            );
-        }
-
+    renderResults(features, boundary) {
         // Remove existing layers and sources
-        if (this.gradientFieldLayer) {
+        if (this.map.getLayer('gradient-field')) {
             this.map.removeLayer('gradient-field');
-            this.gradientFieldLayer = null;
         }
-        if (this.map.getLayer('boundary-outline')) {
-            this.map.removeLayer('boundary-outline');
-        }
-        if (this.map.getSource('boundary-outline')) {
-            this.map.removeSource('boundary-outline');
-        }
+        this.gradientFieldLayer = null;
         if (this.map.getLayer('voronoi-lines')) {
             this.map.removeLayer('voronoi-lines');
         }
@@ -2166,538 +2288,14 @@ class IsosmfarApp {
             this.map.removeSource('features');
         }
 
-        const interpolatedPalettes = this.interpolatedPalettes;
-        const currentPalette = this.currentPalette;
-        const visualizationMode = this.visualizationMode;
-        const idwPower = this.idwPower;
-        const heatBandwidth = this.heatBandwidth;
-
-        // Ground distance per unit of normalized Mercator distance shrinks
-        // away from the equator by cos(latitude); compute it once for this
-        // area's center latitude instead of assuming the equatorial value.
-        const centerLat = (bounds[1] + bounds[3]) / 2;
-        const kmPerMercUnit = 40075.0 * Math.cos(centerLat * Math.PI / 180);
-
-        // Process boundary for clipping
-        const boundaryCoords = [];
-        if (boundary && boundary.coordinates) {
-            let coords;
-            if (boundary.type === 'Polygon') {
-                coords = boundary.coordinates[0];
-            } else if (boundary.type === 'MultiPolygon') {
-                // For MultiPolygon, use the largest polygon
-                let maxArea = 0;
-                let largestPolygon = boundary.coordinates[0][0];
-                for (const polygon of boundary.coordinates) {
-                    const area = turf.area({ type: 'Polygon', coordinates: polygon });
-                    if (area > maxArea) {
-                        maxArea = area;
-                        largestPolygon = polygon[0];
-                    }
-                }
-                coords = largestPolygon;
-            } else {
-                coords = [];
-            }
-
-            // Simplify polygon progressively until it fits in texture
-            const maxVertices = 4096;
-            let tolerance = 0.0001;
-
-            while (coords.length > maxVertices && tolerance < 0.1) {
-                const simplified = turf.simplify(
-                    { type: 'Polygon', coordinates: [coords] },
-                    { tolerance: tolerance, highQuality: false }
-                );
-                coords = simplified.coordinates[0];
-                tolerance *= 2;
-            }
-
-            // If still too many vertices, sample evenly
-            if (coords.length > maxVertices) {
-                const step = Math.ceil(coords.length / maxVertices);
-                const sampled = [];
-                for (let i = 0; i < coords.length; i += step) {
-                    sampled.push(coords[i]);
-                }
-                // Ensure polygon is closed
-                if (sampled[sampled.length - 1] !== sampled[0]) {
-                    sampled.push(sampled[0]);
-                }
-                coords = sampled;
-            }
-
-            // Convert to Mercator
-            for (const coord of coords) {
-                const mc = maplibregl.MercatorCoordinate.fromLngLat(coord);
-                boundaryCoords.push(mc);
-            }
+        const gradientFieldLayer = new FieldLayer(features, boundary, this.getFieldSettings());
+        try {
+            this.map.addLayer(gradientFieldLayer);
+        } catch (error) {
+            this.map.removeLayer(gradientFieldLayer.id); // It would fail again at each frame
+            throw error;
         }
-
-        // Create gradient field layer
-        const gradientLayer = {
-            id: 'gradient-field',
-            type: 'custom',
-            features: fieldFeatures,
-            bounds: bounds,
-            boundaryCoords: boundaryCoords,
-            maxDistanceKm: this.maxDistanceKm,
-            transparency: this.transparency,
-            currentPalette: currentPalette,
-            visualizationMode: visualizationMode,
-            idwPower: idwPower,
-            heatBandwidth: heatBandwidth,
-            kmPerMercUnit: kmPerMercUnit,
-
-            onAdd: function(map, gl) {
-                // =========================================================
-                // WebGL VERSION DETECTION
-                // =========================================================
-                // Detect WebGL version and capabilities
-                const isWebGL2 = gl instanceof WebGL2RenderingContext;
-                this.isWebGL2 = isWebGL2;
-
-                if (isWebGL2) {
-                    console.log('Using WebGL 2.0 for enhanced performance');
-                } else {
-                    console.log('Using WebGL 1.0 with extensions');
-                    // Check for required extensions in WebGL 1
-                    const floatTextureExt = gl.getExtension('OES_texture_float');
-                    if (!floatTextureExt) {
-                        console.warn('Float textures not fully supported, performance may be reduced');
-                    }
-                }
-
-                // =========================================================
-                // SHADER DEFINITIONS
-                // =========================================================
-                const vertexShader = `
-                    attribute vec2 a_position;
-                    uniform mat4 u_matrix;
-                    varying vec2 v_pos;
-
-                    void main() {
-                        gl_Position = u_matrix * vec4(a_position.x, a_position.y, 0.0, 1.0);
-                        v_pos = a_position;
-                    }
-                `;
-
-                const fragmentShader = `
-                    precision highp float;
-
-                    uniform sampler2D u_features_texture;
-                    uniform sampler2D u_palette_texture;
-                    uniform sampler2D u_boundary_texture;
-                    uniform int u_featureCount;
-                    uniform int u_boundaryCount;
-                    uniform float u_maxDistanceKm;
-                    uniform float u_transparency;
-                    uniform float u_textureSize;
-                    uniform float u_boundaryTextureSize;
-                    uniform int u_mode; // 0=distance, 1=density, 2=idw, 3=heat
-                    uniform float u_idwPower;
-                    uniform float u_heatBandwidth;
-                    // km per unit of normalized Mercator distance at this area's
-                    // latitude (40075 * cos(lat)) - replaces a flat equator-only
-                    // constant so distances are correct away from the equator
-                    uniform float u_kmPerMercUnit;
-                    varying vec2 v_pos;
-
-                    // Point in polygon test
-                    bool pointInPolygon(vec2 point) {
-                        if (u_boundaryCount == 0) return true;
-
-                        bool inside = false;
-
-                        for (int i = 0; i < 4096; i++) {
-                            if (i >= u_boundaryCount) break;
-
-                            int j = i - 1;
-                            if (i == 0) j = u_boundaryCount - 1;
-
-                            float row_i = floor(float(i) / u_boundaryTextureSize);
-                            float col_i = mod(float(i), u_boundaryTextureSize);
-                            vec2 texCoord_i = vec2((col_i + 0.5) / u_boundaryTextureSize, (row_i + 0.5) / u_boundaryTextureSize);
-                            vec4 vertex_i = texture2D(u_boundary_texture, texCoord_i);
-
-                            float row_j = floor(float(j) / u_boundaryTextureSize);
-                            float col_j = mod(float(j), u_boundaryTextureSize);
-                            vec2 texCoord_j = vec2((col_j + 0.5) / u_boundaryTextureSize, (row_j + 0.5) / u_boundaryTextureSize);
-                            vec4 vertex_j = texture2D(u_boundary_texture, texCoord_j);
-
-                            float xi = vertex_i.x, yi = vertex_i.y;
-                            float xj = vertex_j.x, yj = vertex_j.y;
-
-                            if (((yi > point.y) != (yj > point.y)) &&
-                                (point.x < (xj - xi) * (point.y - yi) / (yj - yi) + xi)) {
-                                inside = !inside;
-                            }
-                        }
-
-                        return inside;
-                    }
-
-                    void main() {
-                        // Check if point is inside boundary
-                        if (!pointInPolygon(v_pos)) {
-                            discard;
-                        }
-
-                        // Pre-compute squared distance threshold to skip sqrt for out-of-range features
-                        float maxDistMerc = u_maxDistanceKm / u_kmPerMercUnit;
-                        float maxDistSq = maxDistMerc * maxDistMerc;
-
-                        if (u_mode == 0) {
-                            // Distance field mode - use squared distances throughout, sqrt only once at end
-                            float minDistSq = 999999.0;
-
-                            for (int i = 0; i < 5000; i++) {
-                                if (i >= u_featureCount) break;
-
-                                float row = floor(float(i) / u_textureSize);
-                                float col = mod(float(i), u_textureSize);
-                                vec2 texCoord = vec2((col + 0.5) / u_textureSize, (row + 0.5) / u_textureSize);
-
-                                vec4 featureData = texture2D(u_features_texture, texCoord);
-                                vec2 feature = featureData.xy;
-
-                                float dx = v_pos.x - feature.x;
-                                float dy = v_pos.y - feature.y;
-                                float distSq = dx * dx + dy * dy;
-
-                                minDistSq = min(minDistSq, distSq);
-                            }
-
-                            if (minDistSq >= maxDistSq) {
-                                discard;
-                            }
-
-                            float distKm = sqrt(minDistSq) * u_kmPerMercUnit;
-                            float normalized = 1.0 - (distKm / u_maxDistanceKm);
-                            vec4 color = texture2D(u_palette_texture, vec2(normalized, 0.5));
-
-                            gl_FragColor = vec4(color.rgb, u_transparency * normalized);
-
-                        } else if (u_mode == 1) {
-                            // Density field mode - skip sqrt for out-of-range features
-                            float density = 0.0;
-                            float bandwidth = u_maxDistanceKm * 0.25;
-
-                            for (int i = 0; i < 5000; i++) {
-                                if (i >= u_featureCount) break;
-
-                                float row = floor(float(i) / u_textureSize);
-                                float col = mod(float(i), u_textureSize);
-                                vec2 texCoord = vec2((col + 0.5) / u_textureSize, (row + 0.5) / u_textureSize);
-
-                                vec4 featureData = texture2D(u_features_texture, texCoord);
-                                vec2 feature = featureData.xy;
-
-                                float dx = v_pos.x - feature.x;
-                                float dy = v_pos.y - feature.y;
-                                float distSq = dx * dx + dy * dy;
-
-                                if (distSq < maxDistSq) {
-                                    float distKm = sqrt(distSq) * u_kmPerMercUnit;
-                                    float weight = exp(-2.0 * pow(distKm / bandwidth, 2.0));
-                                    density += weight;
-                                }
-                            }
-
-                            if (density < 0.001) {
-                                discard;
-                            }
-
-                            float maxDensity = 3.0;
-                            float x = density / maxDensity;
-                            float k = 4.0;
-                            float sigmoid = 1.0 / (1.0 + exp(-k * (x - 0.3)));
-                            float normalized = pow(sigmoid, 0.85);
-                            normalized = mix(density * 0.05, normalized, smoothstep(0.0, 0.1, density));
-
-                            vec4 color = texture2D(u_palette_texture, vec2(normalized, 0.5));
-                            gl_FragColor = vec4(color.rgb, u_transparency * normalized);
-
-                        } else if (u_mode == 2) {
-                            // IDW (Inverse Distance Weighting) mode - skip sqrt for out-of-range features
-                            float sumWeights = 0.0;
-                            float sumValues = 0.0;
-
-                            for (int i = 0; i < 5000; i++) {
-                                if (i >= u_featureCount) break;
-
-                                float row = floor(float(i) / u_textureSize);
-                                float col = mod(float(i), u_textureSize);
-                                vec2 texCoord = vec2((col + 0.5) / u_textureSize, (row + 0.5) / u_textureSize);
-
-                                vec4 featureData = texture2D(u_features_texture, texCoord);
-                                vec2 feature = featureData.xy;
-
-                                float dx = v_pos.x - feature.x;
-                                float dy = v_pos.y - feature.y;
-                                float distSq = dx * dx + dy * dy;
-
-                                if (distSq < maxDistSq) {
-                                    float distKm = sqrt(distSq) * u_kmPerMercUnit;
-                                    // Avoid division by zero at exact point locations
-                                    if (distKm < 0.001) distKm = 0.001;
-
-                                    float weight = 1.0 / pow(distKm, u_idwPower);
-                                    sumWeights += weight;
-                                    sumValues += weight * (1.0 - distKm / u_maxDistanceKm);
-                                }
-                            }
-
-                            if (sumWeights < 0.001) {
-                                discard;
-                            }
-
-                            float normalized = sumValues / sumWeights;
-                            vec4 color = texture2D(u_palette_texture, vec2(normalized, 0.5));
-
-                            gl_FragColor = vec4(color.rgb, u_transparency * normalized);
-
-                        } else if (u_mode == 3) {
-                            // Heat Diffusion mode (Gaussian kernel) - skip sqrt for out-of-range features
-                            float heat = 0.0;
-                            float bandwidth = u_maxDistanceKm * u_heatBandwidth;
-
-                            for (int i = 0; i < 5000; i++) {
-                                if (i >= u_featureCount) break;
-
-                                float row = floor(float(i) / u_textureSize);
-                                float col = mod(float(i), u_textureSize);
-                                vec2 texCoord = vec2((col + 0.5) / u_textureSize, (row + 0.5) / u_textureSize);
-
-                                vec4 featureData = texture2D(u_features_texture, texCoord);
-                                vec2 feature = featureData.xy;
-
-                                float dx = v_pos.x - feature.x;
-                                float dy = v_pos.y - feature.y;
-                                float distSq = dx * dx + dy * dy;
-
-                                if (distSq < maxDistSq) {
-                                    float distKm = sqrt(distSq) * u_kmPerMercUnit;
-                                    // Gaussian kernel
-                                    float gaussian = exp(-0.5 * pow(distKm / bandwidth, 2.0));
-                                    heat += gaussian;
-                                }
-                            }
-
-                            if (heat < 0.001) {
-                                discard;
-                            }
-
-                            // Normalize using sigmoid function for better visualization
-                            float maxHeat = 2.5;
-                            float x = heat / maxHeat;
-                            float k = 3.0;
-                            float sigmoid = 1.0 / (1.0 + exp(-k * (x - 0.4)));
-                            float normalized = pow(sigmoid, 0.9);
-
-                            vec4 color = texture2D(u_palette_texture, vec2(normalized, 0.5));
-                            gl_FragColor = vec4(color.rgb, u_transparency * normalized);
-                        }
-                    }
-                `;
-
-                const vs = gl.createShader(gl.VERTEX_SHADER);
-                gl.shaderSource(vs, vertexShader);
-                gl.compileShader(vs);
-                if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
-                    console.error('Vertex shader error:', gl.getShaderInfoLog(vs));
-                }
-
-                const fs = gl.createShader(gl.FRAGMENT_SHADER);
-                gl.shaderSource(fs, fragmentShader);
-                gl.compileShader(fs);
-                if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
-                    console.error('Fragment shader error:', gl.getShaderInfoLog(fs));
-                }
-
-                this.program = gl.createProgram();
-                gl.attachShader(this.program, vs);
-                gl.attachShader(this.program, fs);
-                gl.linkProgram(this.program);
-                if (!gl.getProgramParameter(this.program, gl.LINK_STATUS)) {
-                    console.error('Program link error:', gl.getProgramInfoLog(this.program));
-                }                        
-                this.gl = gl;
-                this.map = map;
-
-                // =========================================================
-                // FEATURE TEXTURE CREATION
-                // =========================================================
-                // Create texture for storing feature positions
-                // Uses configured texture size and max features limit
-                const textureSize = CONFIG.TEXTURE_SIZE;
-                this.textureSize = textureSize;
-
-                const textureData = new Float32Array(textureSize * textureSize * 4);
-                const maxFeatures = Math.min(this.features.length, CONFIG.MAX_FEATURES);
-
-                // Convert feature coordinates to Mercator projection for GPU
-                for (let i = 0; i < maxFeatures; i++) {
-                    const mc = maplibregl.MercatorCoordinate.fromLngLat([
-                        this.features[i].lon,
-                        this.features[i].lat
-                    ]);
-                    textureData[i * 4] = mc.x;
-                    textureData[i * 4 + 1] = mc.y;
-                }
-
-                // Create and configure features texture
-                this.featuresTexture = gl.createTexture();
-                gl.bindTexture(gl.TEXTURE_2D, this.featuresTexture);
-
-                // Use WebGL 2.0 internal format if available, fallback to WebGL 1.0
-                const internalFormat = isWebGL2 ? gl.RGBA32F : gl.RGBA;
-                gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, textureSize, textureSize, 0,
-                             gl.RGBA, gl.FLOAT, textureData);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-
-                // =========================================================
-                // BOUNDARY TEXTURE CREATION
-                // =========================================================
-                // Create texture for storing boundary polygon vertices
-                const boundaryTextureSize = 64;
-                this.boundaryTextureSize = boundaryTextureSize;
-
-                const boundaryTextureData = new Float32Array(boundaryTextureSize * boundaryTextureSize * 4);
-                const boundaryVertexCount = Math.min(this.boundaryCoords.length, 4096);
-
-                for (let i = 0; i < boundaryVertexCount; i++) {
-                    boundaryTextureData[i * 4] = this.boundaryCoords[i].x;
-                    boundaryTextureData[i * 4 + 1] = this.boundaryCoords[i].y;
-                }
-
-                this.boundaryTexture = gl.createTexture();
-                gl.bindTexture(gl.TEXTURE_2D, this.boundaryTexture);
-                gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, boundaryTextureSize, boundaryTextureSize, 0,
-                             gl.RGBA, gl.FLOAT, boundaryTextureData);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-
-                this.boundaryVertexCount = boundaryVertexCount;
-
-                // Create palette texture
-                this.paletteTexture = gl.createTexture();
-                this.updatePaletteTexture(gl);
-
-                // Get uniform locations
-                this.matrixLocation = gl.getUniformLocation(this.program, 'u_matrix');
-                this.featuresTextureLocation = gl.getUniformLocation(this.program, 'u_features_texture');
-                this.paletteTextureLocation = gl.getUniformLocation(this.program, 'u_palette_texture');
-                this.boundaryTextureLocation = gl.getUniformLocation(this.program, 'u_boundary_texture');
-                this.featureCountLocation = gl.getUniformLocation(this.program, 'u_featureCount');
-                this.boundaryCountLocation = gl.getUniformLocation(this.program, 'u_boundaryCount');
-                this.maxDistanceKmLocation = gl.getUniformLocation(this.program, 'u_maxDistanceKm');
-                this.transparencyLocation = gl.getUniformLocation(this.program, 'u_transparency');
-                this.textureSizeLocation = gl.getUniformLocation(this.program, 'u_textureSize');
-                this.boundaryTextureSizeLocation = gl.getUniformLocation(this.program, 'u_boundaryTextureSize');
-                this.modeLocation = gl.getUniformLocation(this.program, 'u_mode');
-                this.idwPowerLocation = gl.getUniformLocation(this.program, 'u_idwPower');
-                this.heatBandwidthLocation = gl.getUniformLocation(this.program, 'u_heatBandwidth');
-                this.kmPerMercUnitLocation = gl.getUniformLocation(this.program, 'u_kmPerMercUnit');
-                this.positionLocation = gl.getAttribLocation(this.program, 'a_position');
-
-                this.featureCount = maxFeatures;
-
-                // Pre-allocate position buffer (reused every frame)
-                this.positionBuffer = gl.createBuffer();
-                this.positions = new Float32Array(12); // 6 vertices × 2 coords
-            },
-
-            updatePaletteTexture: function(gl) {
-                const palette = interpolatedPalettes[this.currentPalette];
-                const steps = CONFIG.PALETTE_INTERPOLATION_STEPS;
-                const paletteData = new Uint8Array(steps * 4);
-
-                for (let i = 0; i < steps; i++) {
-                    const hex = palette[i];
-                    const rgb = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
-                    paletteData[i * 4] = Number.parseInt(rgb[1], 16);
-                    paletteData[i * 4 + 1] = Number.parseInt(rgb[2], 16);
-                    paletteData[i * 4 + 2] = Number.parseInt(rgb[3], 16);
-                    paletteData[i * 4 + 3] = 255;
-                }
-
-                gl.bindTexture(gl.TEXTURE_2D, this.paletteTexture);
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, steps, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, paletteData);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-            },
-
-            render: function(gl, args) {
-                const matrix = args.defaultProjectionData.mainMatrix;
-                if (this.lastPalette !== this.currentPalette) {
-                    this.updatePaletteTexture(gl);
-                    this.lastPalette = this.currentPalette;
-                }
-
-                gl.useProgram(this.program);
-
-                const [minLon, minLat, maxLon, maxLat] = this.bounds;
-                const sw = maplibregl.MercatorCoordinate.fromLngLat([minLon, minLat]);
-                const ne = maplibregl.MercatorCoordinate.fromLngLat([maxLon, maxLat]);
-
-                // Reuse pre-allocated buffer and typed array
-                const p = this.positions;
-                p[0] = sw.x; p[1] = sw.y;
-                p[2] = ne.x; p[3] = sw.y;
-                p[4] = sw.x; p[5] = ne.y;
-                p[6] = ne.x; p[7] = sw.y;
-                p[8] = ne.x; p[9] = ne.y;
-                p[10] = sw.x; p[11] = ne.y;
-
-                gl.bindBuffer(gl.ARRAY_BUFFER, this.positionBuffer);
-                gl.bufferData(gl.ARRAY_BUFFER, p, gl.DYNAMIC_DRAW);
-
-                gl.uniformMatrix4fv(this.matrixLocation, false, new Float32Array(matrix));
-
-                // Bind textures
-                gl.activeTexture(gl.TEXTURE0);
-                gl.bindTexture(gl.TEXTURE_2D, this.featuresTexture);
-                gl.uniform1i(this.featuresTextureLocation, 0);
-
-                gl.activeTexture(gl.TEXTURE1);
-                gl.bindTexture(gl.TEXTURE_2D, this.paletteTexture);
-                gl.uniform1i(this.paletteTextureLocation, 1);
-
-                gl.activeTexture(gl.TEXTURE2);
-                gl.bindTexture(gl.TEXTURE_2D, this.boundaryTexture);
-                gl.uniform1i(this.boundaryTextureLocation, 2);
-
-                gl.uniform1i(this.featureCountLocation, this.featureCount);
-                gl.uniform1i(this.boundaryCountLocation, this.boundaryVertexCount);
-                gl.uniform1f(this.maxDistanceKmLocation, this.maxDistanceKm);
-                gl.uniform1f(this.transparencyLocation, this.transparency);
-                gl.uniform1f(this.textureSizeLocation, this.textureSize);
-                gl.uniform1f(this.boundaryTextureSizeLocation, this.boundaryTextureSize);
-                gl.uniform1f(this.idwPowerLocation, this.idwPower);
-                gl.uniform1f(this.heatBandwidthLocation, this.heatBandwidth);
-                gl.uniform1f(this.kmPerMercUnitLocation, this.kmPerMercUnit);
-
-                let modeValue = 0;
-                if (this.visualizationMode === 'density') modeValue = 1;
-                else if (this.visualizationMode === 'idw') modeValue = 2;
-                else if (this.visualizationMode === 'heat') modeValue = 3;
-                gl.uniform1i(this.modeLocation, modeValue);
-
-                gl.enableVertexAttribArray(this.positionLocation);
-                gl.vertexAttribPointer(this.positionLocation, 2, gl.FLOAT, false, 0, 0);
-
-                gl.enable(gl.BLEND);
-                gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-                gl.drawArrays(gl.TRIANGLES, 0, 6);
-            }
-        };
-
-        this.gradientFieldLayer = gradientLayer;
-
-        // Add gradient layer
-        this.map.addLayer(gradientLayer);
+        this.gradientFieldLayer = gradientFieldLayer;
 
         // Add Voronoi overlay if checkbox is checked
         if (this.showVoronoiBorders) {
@@ -2738,7 +2336,8 @@ class IsosmfarApp {
     showStats(stats) {
         document.getElementById('stats').style.display = 'block';
         document.getElementById('feature-count').textContent = `Features found: ${stats.featureCount}`;
-        document.getElementById('area-size').textContent = `Area size: ${Math.round(stats.areaSizeKm2)} km²`;
+        const areaSize = stats.areaSizeKm2 < 10 ? stats.areaSizeKm2.toPrecision(2) : Math.round(stats.areaSizeKm2);
+        document.getElementById('area-size').textContent = `Area size: ${areaSize} km²`;
         document.getElementById('computed-max-distance').textContent = `Feature density: ${stats.density.toFixed(3)}/km²`;
     }
 
@@ -2797,17 +2396,19 @@ class IsosmfarApp {
      * @param {string} text - Status message to display
      */
     showStatus(text) {
+        clearTimeout(this.statusTimer);
         document.getElementById('status').classList.add('active');
         document.getElementById('status-text').textContent = text;
     }
 
     /**
-     * Hide status bar with configured delay
+     * Hide status bar after a delay
      */
-    hideStatus() {
-        setTimeout(() => {
+    hideStatus(delay = CONFIG.STATUS_HIDE_DELAY_MS) {
+        clearTimeout(this.statusTimer);
+        this.statusTimer = setTimeout(() => {
             document.getElementById('status').classList.remove('active');
-        }, CONFIG.STATUS_HIDE_DELAY_MS);
+        }, delay);
     }
 
     /**
@@ -2823,7 +2424,8 @@ class IsosmfarApp {
         div.textContent = text;
         messages.appendChild(div);
         const timeout = type === 'error' ? CONFIG.ERROR_MESSAGE_TIMEOUT_MS : CONFIG.MESSAGE_TIMEOUT_MS;
-        setTimeout(() => {
+        clearTimeout(this.messageTimer);
+        this.messageTimer = setTimeout(() => {
             messages.innerHTML = '';
         }, timeout);
     }

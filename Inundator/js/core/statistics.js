@@ -9,16 +9,18 @@ import { DamGeometry } from './dam-geometry.js';
 export class Statistics {
     /**
      * Calculate all reservoir statistics
+     * @param {{heightM: number, extensionM: number}|null} dam - Actual dam, automatic extension included, as reported by the worker
      */
-    static calculate(polygon, floodedCells, demData, damLine, crestElevation, elapsedSeconds = null) {
+    static calculate(polygon, floodedCells, demData, damLine, crestElevation, elapsedSeconds = null, dam = null) {
         if (!polygon) return null;
 
         // Calculate surface area
         const areaM2 = globalThis.turf.area(polygon);
         const areaKm2 = areaM2 / 1000000;
 
-        // Calculate dam length
-        const damLength = damLine ? globalThis.turf.length(damLine, { units: 'meters' }) : 0;
+        // Calculate dam length, including what the algorithm added to close the valley
+        const damExtension = dam ? dam.extensionM : 0;
+        const damLength = (damLine ? globalThis.turf.length(damLine, { units: 'meters' }) : 0) + damExtension;
 
         // Calculate depths and volume from DEM data
         let minElevation = Infinity;
@@ -27,13 +29,19 @@ export class Statistics {
         let validCells = 0;
 
         if (demData && floodedCells) {
-            const cellAreaM2 = DamGeometry.getCellArea(demData, damLine);
+            const cellAreaByRow = new Map(); // Varies with latitude
 
             for (const cell of floodedCells) {
                 const elevation = demData.data[cell];
                 if (elevation > CONFIG.dem.noDataValue) {
                     minElevation = Math.min(minElevation, elevation);
                     const depth = crestElevation - elevation;
+                    const row = Math.floor(cell / demData.width);
+                    let cellAreaM2 = cellAreaByRow.get(row);
+                    if (cellAreaM2 === undefined) {
+                        cellAreaM2 = DamGeometry.getCellArea(demData, row);
+                        cellAreaByRow.set(row, cellAreaM2);
+                    }
                     totalVolume += depth * cellAreaM2;
                     depthSum += depth;
                     validCells++;
@@ -52,6 +60,8 @@ export class Statistics {
             maxDepthM: maxDepth,
             avgDepthM: avgDepth,
             damLengthM: damLength,
+            damExtensionM: damExtension,
+            damHeightM: dam ? dam.heightM : null,
             floodedCellCount: floodedCells.length,
             validCellCount: validCells,
             minElevation,
@@ -87,7 +97,9 @@ export class Statistics {
             volume: `${stats.volumeMillionM3.toFixed(2)} million m³`,
             maxDepth: `${stats.maxDepthM.toFixed(1)} m`,
             avgDepth: `${stats.avgDepthM.toFixed(1)} m`,
-            damLength: `${stats.damLengthM.toFixed(0)} m`,
+            damLength: `${stats.damLengthM.toFixed(0)} m` +
+                (stats.damExtensionM >= 1 ? ` (${stats.damExtensionM.toFixed(0)} m added)` : ''),
+            damHeight: Number.isFinite(stats.damHeightM) ? `${stats.damHeightM.toFixed(0)} m` : '-',
             elapsedTime
         };
     }

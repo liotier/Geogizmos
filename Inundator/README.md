@@ -15,7 +15,7 @@ Try it - it is live at https://liotier.github.io/Geogizmos/Inundator !
 - **Physics-Based Flooding**: Simulates water accumulation following natural topography
 - **Dynamic DEM Expansion**: Automatically expands terrain data for massive valley lakes (up to 100km radius)
 - **Real-time Visualization**: See the reservoir extent on the map with semi-transparent water overlay
-- **Reservoir Statistics**: Surface area, volume, depth metrics, and dam length
+- **Reservoir Statistics**: Surface area, volume, depth metrics, dam height and length
 - **Multiple Basemaps**: OpenTopoMap (with contour lines), OpenStreetMap, or satellite imagery
 - **Export Options**: Save results as PNG images or GeoJSON files
 - **Location Search**: Built-in geocoding to find valleys and dam sites worldwide
@@ -51,9 +51,9 @@ Inundator/
 When you draw a dam line across a valley, Inundator simulates the reservoir that would form behind it:
 
 1. **Dam Crest Calculation**: The dam crest elevation is the higher of the two DEM terrain elevations at the dam line's endpoints (the lower end is assumed to be extended up to this level by the dam structure)
-2. **Dam Extension**: Extends the dam line from its lower endpoint until it hits terrain higher than the crest, preventing water leakage around the sides
+2. **Dam Extension**: Extends the dam line from its lower endpoint until it hits terrain higher than the crest, preventing water leakage around the sides. The height and length shown include this extension, and a warning appears when it crosses ground much lower than the line you drew: the lake then needs a far larger dam
 3. **Flood Simulation**: Simulates water filling to a level 1 meter below the dam crest (safety freeboard), spreading across all terrain below this elevation
-4. **Upstream Selection**: Distinguishes between the confined upstream reservoir (what you want) and the potentially unbounded downstream river (which would run to the ocean)
+4. **Upstream Selection**: Distinguishes between the confined upstream reservoir (what you want) and the potentially unbounded downstream river (which would run to the ocean), because only the latter runs down below the foot of the dam
 5. **Polygon Generation**: Converts the flooded grid cells into a smooth polygon using marching squares algorithm
 6. **Statistics Calculation**: Computes surface area, volume, maximum depth, and other metrics
 
@@ -68,62 +68,57 @@ The flood algorithm runs in a Web Worker (separate thread) to keep the UI respon
 1. **Dam Geometry**:
    - Extends the user-drawn dam line to valley walls (cells above water level)
    - Creates a barrier set representing the dam structure
-   - Caches geometry for reuse if DEM expands (same dam endpoints = same geometry)
+   - Records the foot of the dam: the lowest ground under it, extension included
 
 2. **Seed Finding**:
-   - Identifies starting cells adjacent to the middle of the dam
-   - Seeds must be below water level (dam crest - 1m safety margin)
-   - Finds seeds on both sides of the dam
+   - Takes the lowest cell against the dam on each side of the line, provided it lies below water level (dam crest - 1m safety margin)
+   - The middle of the line would be a poor choice: it may stand on a knoll, or in a river running along the line
 
 3. **Partitioning Setup**:
    - Calculates dam vector from first to last endpoint
-   - Uses cross product to partition flooded cells into three categories:
-     - Left side (cross product > 0)
-     - Right side (cross product < 0)
-     - On the perpendicular line (cross product = 0, not assigned to either side)
-   - This ternary classification enables detection of which side is confined (upstream) vs runaway (downstream)
+   - Uses the sign of the cross product to put each seed on the left or right side of the dam
+   - From then on, each flooded cell inherits the side of the cell it was reached from
 
 **Phase 2: Flood Fill**
 
 Uses simple breadth-first search (BFS) with a FIFO queue:
 
 ```
-visited = array marking cells as: 0=unvisited, 1=flooded, 2=barrier
-queue = simple FIFO queue starting with seed cells
-leftSide, rightSide = sets tracking flooded cells by dam side
+visited = array marking cells as: 0=unvisited, 1=left side, 2=right side, 3=barrier
+queue = simple FIFO queue starting with the two seed cells
 maxWaterLevel = damCrestElevation - 1.0  // Safety freeboard
 
 while queue not empty and iterations < limit:
     cell = queue.shift()
+    if cell is on the downstream side: skip it
 
     for each neighbor of cell:
-        if neighbor elevation < maxWaterLevel and not visited:
-            mark as flooded
-            partition into leftSide or rightSide using cross product
-            add to queue
+        if neighbor elevation < maxWaterLevel:
+            if visited from the other side: abort, water flows around the dam
+            if not visited: mark with the side of cell, add to queue
+
+    if one side has flooded 200 cells more than 10 m below the foot of the dam:
+        that side is downstream (see below)
+
+    every 5k iterations:
+        check if approaching DEM edge → request expansion if needed
+        check growth → detect stagnation (see below)
 
     every 50k iterations:
-        check if approaching DEM edge → request expansion if needed
-        check growth rates → detect stagnation (see below)
-        check total area → abort if exceeds 1000 km² safety limit
+        check area, downstream excluded → abort if exceeds 1000 km² safety limit
 ```
 
-**Phase 3: Stagnation Detection**
+**Phase 3: Telling Upstream From Downstream**
 
-Every 50,000 iterations, the algorithm analyzes growth patterns:
+Water held by a dam cannot stand on ground lower than the foot of that dam, whereas the river below it soon does:
 
-- **Confined valley**: One side stops growing (bounded by terrain)
-- **Runaway downstream**: Other side keeps growing (river flowing to ocean)
-- **Detection criteria**: Side is stagnant if:
-  - Not growing at all, OR
-  - Other side is growing 10x faster AND is 5x larger
-- **Action**: After 3 consecutive stagnant checks (150k iterations), select stagnant side as upstream reservoir
-
-This prevents the algorithm from flooding entire continents when the dam placement accidentally includes downstream drainage.
+- **Downstream side**: The first side to flood 200 cells lying more than 10 m below the foot of the dam. It is no longer followed, which spares most of the computation and of the terrain downloads
+- **Leak**: If the retained side then floods more than 2 km² of such ground, it has found a way down too, over a saddle for example, and the computation stops with an explanation. The threshold is generous because an open-pit mine or a karst depression may legitimately lie upstream
+- **Fallback**: In a valley too flat for either side to go down 10 m, the side that stays without any growth for 3 consecutive checks while the other keeps growing is taken as the reservoir
 
 **Phase 4: Final Selection**
 
-If stagnation doesn't trigger (both sides confined):
+If neither test concluded (both sides confined):
 
 - **V-shaped valley detection**: If size ratio < 4x, both sides are legitimate upstream - keep both
 - **One-sided valley**: If one side is 4x+ larger, select smaller as upstream, reject larger as downstream
@@ -139,10 +134,10 @@ If stagnation doesn't trigger (both sides confined):
 
 When flooding approaches the edge of loaded terrain data:
 
-1. **Edge Detection**: Checks if any flooded cells are within 20% of grid boundary
-2. **State Preservation**: Serializes queue, flooded cells, stagnation counters, growth tracking
-3. **Expansion Request**: Requests 2x larger DEM buffer (10km → 20km → 40km → 80km)
-4. **Tile Fetching**: Fetches additional DEM tiles in parallel (up to 8 concurrent requests)
+1. **Edge Detection**: Checks if any flooded cells, downstream side excluded, are within 500 cells of the grid boundary (about 7 km at 45° latitude)
+2. **State Preservation**: Serializes dam geometry, queue, flooded cells and counters. The worker keeps nothing between jobs
+3. **Expansion Request**: Requests terrain in the directions concerned only, by 10 km, then 20 km, then 30 km at a time
+4. **Tile Fetching**: Fetches additional DEM tiles in parallel (the browser limits concurrent requests)
 5. **State Restoration**: Remaps all saved cells to new larger grid using coordinate math
 6. **Resume**: Continues flood fill from exact point where it left off
 
@@ -155,9 +150,8 @@ The algorithm correctly handles:
 - **Complex topography**: Islands, peninsulas, multiple arms
 - **Natural barriers**: Ridges, hills, saddles within the flood zone
 - **V-shaped valleys**: Detects when both sides are legitimate upstream
-- **Curved valleys**: Conservative stagnation thresholds prevent premature stopping
+- **Curved valleys**: Sides follow the water, not the geometry of the dam line
 - **Massive lakes**: Safety limit (1000 km²) prevents runaway computation
-- **Ternary partition edge case**: Cells exactly on perpendicular (cross product = 0) handled correctly
 - **Edge cases**: DEM expansion preserves exact state across grid size changes
 
 ## Design Decisions
@@ -170,13 +164,12 @@ Early versions used a min-heap priority queue (Dijkstra-like algorithm) to flood
 - **Simpler**: O(1) queue operations vs O(log n) for heap
 - **Faster**: No sorting overhead - just add to end, remove from front
 - **Sufficient**: With fixed water level, elevation order doesn't matter for correctness
-- **Predictable**: Linear growth pattern makes stagnation detection reliable
+- **Predictable**: Both sides grow layer by layer, at the same pace
 
 **Why priority queue wasn't needed**:
 - Water level is fixed at (dam crest - 1m), not gradually rising
 - All cells below this level will flood regardless of order
 - We only care about spatial extent, not filling sequence
-- Stagnation detection works on growth rates, not elevation gradients
 
 ### Why Fixed Water Level?
 
@@ -190,46 +183,17 @@ The algorithm uses a constant water level (dam crest - 1m) rather than simulatin
 
 **Limitation**: Cannot simulate intermediate fill levels or filling dynamics. The tool shows maximum capacity only.
 
-### Why Ternary Partition Using Cross Product?
+### Why Look Below the Foot of the Dam?
 
-The algorithm uses cross product to partition flooded cells into three categories:
+Without upstream/downstream detection, the algorithm would flood until hitting the ocean (millions of cells).
 
-**The three categories**:
-1. **Left side**: cross product > 0
-2. **Right side**: cross product < 0
-3. **On perpendicular line**: cross product = 0 (cells exactly on the line perpendicular to dam, not assigned to either side)
+Until December 2026, it waited for one side to stop growing. That is sound, but slow: the downstream side has to be flooded for as long as the reservoir keeps growing. On the Tigris, the water below the Ilısu dam alone exhausted the 1000 km² limit before the 313 km² reservoir was complete.
 
-**Purpose**: Distinguish upstream reservoir from downstream river in real-time
-
-**Why cross product**:
-- **Works for any dam orientation**: Automatically adjusts to dam angle
-- **Real-time classification**: Cells classified as flooded, no post-processing
-- **Enables stagnation detection**: Track growth of each side independently
-- **Mathematically precise**: Perpendicular line defined by geometry, not heuristics
-
-**Alternatives considered and rejected**:
-1. **Connected component analysis after flooding**: Would flood entire river system first, wasting computation
-2. **Elevation-based heuristics**: Fails for dams in valleys with gentle downstream slopes
-3. **Distance from dam**: Fails for curved valleys where upstream bends back
-
-**Handling the ternary case**: Cells with cross product = 0 (exactly on the perpendicular line) are still flooded but not counted toward left or right growth statistics. In practice, this is rare due to discrete grid.
-
-### Why Stagnation Detection?
-
-Without upstream/downstream detection, the algorithm would flood until hitting ocean (millions of cells):
-
-**Key insight**: In a real valley, upstream reservoir is confined by terrain (stops growing), while downstream river is unbounded (keeps growing to ocean).
-
-**Detection method**:
-- Track growth rate of each side every 50k iterations
-- Side is "stagnant" if it stops growing OR grows much slower than other side
-- After 3 consecutive stagnant checks (150k iterations), select stagnant side as upstream
-
-**Thresholds are conservative** (10x growth difference, 5x size difference) to avoid premature stopping in curved valleys where one arm might temporarily slow down.
+The foot of the dam gives an earlier and firmer answer. Compared on 79 random dams in the Écrins massif, both methods find exactly the same lakes, about four times faster with the newer one.
 
 ### Why V-Shaped Valley Detection?
 
-In some valleys, both sides of the ternary partition are legitimate upstream (valley forks into two arms):
+In some valleys, both sides of the dam are legitimate upstream (valley forks into two arms):
 
 **Detection**: If the size ratio between larger and smaller side < 4x, consider both sides upstream
 
@@ -237,11 +201,10 @@ In some valleys, both sides of the ternary partition are legitimate upstream (va
 - True downstream runaway would be orders of magnitude larger (10x-100x+)
 - 4x threshold allows for realistic asymmetry in valley arms
 - Conservative: Better to include both arms than incorrectly reject one
-- Ternary classification treats middle cells (cross product = 0) as neither side
 
 **Example**: Dam across valley that splits into two tributary canyons. Both arms should be included in reservoir, even if one is somewhat larger.
 
-**Implementation**: When neither side triggers stagnation detection and both sides are similar in size, combine them: `flooded = new Set([...leftSide, ...rightSide])`
+**Implementation**: When neither side is identified as downstream and both sides are similar in size, combine them: `flooded = new Set([...leftSide, ...rightSide])`
 
 ### Why Revert Boundary-Only Polygon Optimization?
 
@@ -251,9 +214,8 @@ An earlier optimization (commit 631e4ca) attempted to process only boundary cell
 1. **Reliability over performance**: Multiple test failures with "0 boundary cells"
 2. **Inherent complexity**: Boundary cells accumulated during flood fill were biased toward recently growing areas
 3. **Stagnation conflict**: When stagnation detection selected non-growing side (e.g., left) as upstream, boundary cells from growing side (right) had no overlap
-4. **Ternary partition complication**: Middle cells (cross product = 0) made boundary tracking even more complex
-5. **Multiple failed fixes**: Three attempts to fix (filtering, recalculation) added complexity without guaranteeing reliability
-6. **Maintenance burden**: Future changes to flood algorithm or ternary classification could easily break boundary tracking
+4. **Multiple failed fixes**: Three attempts to fix (filtering, recalculation) added complexity without guaranteeing reliability
+5. **Maintenance burden**: Future changes to flood algorithm could easily break boundary tracking
 
 **Current approach**: Process all flooded cells for polygon generation using marching squares. Slower but reliable and correct.
 
@@ -261,17 +223,16 @@ An earlier optimization (commit 631e4ca) attempted to process only boundary cell
 
 ### Why 1000 km² Area Safety Limit?
 
-The algorithm aborts if flooded area exceeds 1000 km²:
+The algorithm aborts if the lake, downstream side excluded, exceeds 1000 km²:
 
 **Purpose**: Prevent runaway computation from user error (dam placed in wrong location)
 
 **Examples that would trigger this**:
-- Dam placed downstream of valley (floods to ocean)
 - Dam placed on major river with flat floodplain
-- Very flat terrain where stagnation detection fails
+- Very flat terrain where neither side can be identified as downstream
 
 **User experience**: Clear error message explains the limit and suggests solutions:
-1. Raise dam crest elevation (reduces flooded area)
+1. Place both ends of the dam lower on the slopes (the water level follows the higher end)
 2. Place dam in narrower section of valley
 3. If genuinely modeling a massive reservoir, increase limit in config.js
 
@@ -301,7 +262,7 @@ All tunable parameters are in `js/config.js`, and are sent to the flood
 Web Worker with every job so both threads always agree on the same numbers:
 
 - **DEM Settings**: Initial buffer (10km), maximum buffer (100km), zoom levels, tile limits
-- **Flood Algorithm**: Iteration limit (20M), area safety limit (1000 km²), edge proximity threshold, stagnation-check interval
+- **Flood Algorithm**: Iteration limit (20M), area safety limit (1000 km²), edge proximity threshold, stagnation-check interval, thresholds that identify the downstream side
 - **Dam Parameters**: Flood freeboard below the computed dam crest (1m), sampling intervals
 - **Visualization**: Colors, opacity, simplification tolerance
 - **Map Settings**: Default location, basemaps, zoom limits
@@ -317,8 +278,7 @@ Web Worker with every job so both threads always agree on the same numbers:
 5. **Export**: Save the result as PNG image or GeoJSON file
 
 The application automatically:
-- Calculates optimal crest elevation from terrain along dam line
-- Applies 95% fill level safety factor
+- Sets the crest at the elevation of the dam's higher end, and fills to 1 m below it
 - Extends dam to valley walls to prevent leakage
 - Expands terrain data if lake approaches initial boundary
 - Selects upstream reservoir (excluding downstream areas)
@@ -354,7 +314,22 @@ Alternatively, you can open `index.html` directly in a modern browser - ES6 modu
 
 ### Deployment
 
-The application automatically deploys to GitHub Pages when changes are pushed to the `main` branch. See `.github/workflows/deploy-inundator.yml` for the deployment configuration.
+The application automatically deploys to GitHub Pages when changes are pushed to the `main` branch. See `.github/workflows/deploy-production.yml` for the deployment configuration.
+
+### Testing
+
+`npm test`, from the root of the repository, runs the unit tests of both applications.
+
+`npm run validate:inundator` compares the algorithm with four real reservoirs, on real terrain. It isn't part of the tests because it downloads a few hundred MB of tiles. The terrain data was recorded before these dams were built, so the valleys are empty. Results in December 2026:
+
+| Reservoir | Volume, computed | Volume, published | Area, computed | Area, published |
+|---|---|---|---|---|
+| [Deriner](https://www.power-technology.com/projects/deriner-dam-and-hydroelectric-power-plant-hepp/), Turkey | 1702 million m³ | 1969 million m³ | 24 km² | 26.4 km² |
+| [Gibe III](https://en.wikipedia.org/wiki/Gilgel_Gibe_III_Dam), Ethiopia | 13 837 million m³ | 14 700 million m³ | 201 km² | 210 km² |
+| [Ilısu](https://en.wikipedia.org/wiki/Il%C4%B1su_Dam), Turkey | 10 067 million m³ | 10 410 million m³ | 299 km² | 313 km² |
+| [Tekezé](https://en.wikipedia.org/wiki/Tekez%C3%A9_Dam), Ethiopia | 7767 million m³ | 9300 million m³ | 148 km² | not comparable |
+
+Volumes fall 3 to 16 % short, areas 4 to 9 %.
 
 ### Debugging
 
@@ -364,7 +339,7 @@ Open browser console (F12) to see detailed algorithm output:
 - Seed cell identification
 - Flooding progress (iterations, queue size, cells flooded)
 - DEM expansion requests
-- Water body detection and scoring
+- Which side is downstream, and why
 - Final statistics
 
 ### Adding Features
@@ -385,6 +360,7 @@ The current implementation prioritizes reliability and simplicity over raw speed
 - **Web Workers**: Computation runs in background thread (UI remains responsive)
 - **Simple BFS Queue**: O(1) queue operations - just push/shift on array
 - **Running counters**: Left/right side cell counts maintained incrementally during flood fill, avoiding full array scans
+- **Downstream pruning**: Water below the dam is abandoned as soon as it is identified
 - **Stateful DEM Expansion**: Preserves flood state across terrain expansions (no restart)
 - **Parallel Tile Fetching**: Elevation tiles fetched concurrently with `Promise.all`
 - **Bitwise zoom math**: `1 << zoom` instead of `Math.pow(2, zoom)` for tile coordinate calculations
@@ -403,7 +379,7 @@ The current implementation prioritizes reliability and simplicity over raw speed
 **Performance characteristics**:
 - Flood fill is O(n) where n = number of flooded cells
 - Queue operations are O(1) per cell
-- Stagnation detection is O(1) every 50k iterations
+- Stagnation detection is O(1) every 5k iterations
 - Polygon generation is O(n) using marching squares
 - DEM expansion remapping is O(n) where n = flooded cells at expansion time
 
@@ -438,9 +414,7 @@ Subresource Integrity hashes in `index.html`.
 - **DEM Coverage**: 10km initial radius, auto-expands to 100km if needed
 - **DEM Grid Size**: Up to 100 million cells (10,000×10,000 at maximum expansion)
 - **Tile Capacity**: Up to 40×40 tiles (1,600 tiles) per computation
-- **Parallel Tile Fetching**: 8 concurrent requests for faster DEM loading
-- **Expansion Strategy**: Doubles buffer radius on each expansion (10→20→40→80km)
-- **Partition Accuracy**: Ternary classification using cross product (left/right/perpendicular)
+- **Expansion Strategy**: Adds 10, 20, then 30 km at a time, only towards the edges that water approaches
 
 ## Known Limitations
 
