@@ -25,6 +25,7 @@ I love Openstreetmap !
 - **Share your visualizations**
   Every parameter encoded in the URL – copy and share exact visualizations with colleagues.
   All settings (area, query, colors, mode) preserved in shareable links.
+  Areas are identified by their Openstreetmap object, so that Paris, Texas doesn't turn into Paris, France.
 
 - **Flexible queries**
   Define features of interest with simple `key=value` filters or full [Overpass QL](https://wiki.openstreetmap.org/wiki/Overpass_API/Overpass_QL) queries.
@@ -89,6 +90,7 @@ Isosmfar showcases several sophisticated web development techniques:
 ### Advanced Caching & Resilience
 - **IndexedDB caching layer** storing Overpass API results for 7 days – instant reloads for repeat queries
 - **Automatic retry with exponential backoff** (1s, 2s, 4s delays) for failed API calls
+- **Completeness check** – Overpass silently truncates its CSV output when it runs out of time or memory, so queries end with a count that only comes if everything went well
 - **Smart cache invalidation** based on configurable expiration policies
 - Reduced API load while maintaining fresh data
 

@@ -12,6 +12,7 @@ const browserGlobals = {
     URLSearchParams: 'readonly',
     localStorage: 'readonly',
     indexedDB: 'readonly',
+    IDBKeyRange: 'readonly',
     IDBRequest: 'readonly',
     Image: 'readonly',
     Worker: 'readonly',

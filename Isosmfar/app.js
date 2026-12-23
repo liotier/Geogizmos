@@ -12,6 +12,7 @@ const CONFIG = {
     OVERPASS_API_URL: 'https://overpass-api.de/api/interpreter',
     OVERPASS_TIMEOUT: 30,
     NOMINATIM_API_URL: 'https://nominatim.openstreetmap.org/search',
+    NOMINATIM_LOOKUP_URL: 'https://nominatim.openstreetmap.org/lookup',
 
     // Retry Configuration
     MAX_RETRIES: 3,
@@ -30,6 +31,7 @@ const CONFIG = {
     // Visualization Defaults
     DEFAULT_RADIUS_PERCENT: 0.12, // 12% of area characteristic dimension
     MIN_DISTANCE_KM: 0.01, // 10 meters
+    MIN_DISTANCE_LIMIT_KM: 0.05, // Upper end of the radius slider for the smallest areas
     MAX_VORONOI_COALESCE_KM: 20,
     DEFAULT_TRANSPARENCY: 0.5,
     DEFAULT_IDW_POWER: 2.0,
@@ -60,6 +62,7 @@ const CONFIG = {
     DB_NAME: 'isosmfar_cache',
     DB_VERSION: 1,
     CACHE_STORE_NAME: 'overpass_results',
+    CACHE_KEY_PREFIX: 'overpass2_', // Under 'overpass_', failed queries were stored as empty results
     CACHE_MAX_AGE_DAYS: 7
 };
 
@@ -143,6 +146,20 @@ function throttle(func, wait) {
 }
 
 /**
+ * An error that would only happen again, so not worth a retry
+ */
+class PermanentError extends Error {}
+
+/**
+ * Distance for display: metres below 1 km, then one decimal below 10 km
+ */
+function formatDistance(km) {
+    if (km < 1) return `${Math.round(km * 1000)} m`;
+    if (km < 10) return `${Number(km.toFixed(1))} km`;
+    return `${Math.round(km)} km`;
+}
+
+/**
  * Retries an async function with exponential backoff
  * @param {Function} fn - Async function to retry
  * @param {number} maxRetries - Maximum number of retry attempts
@@ -155,6 +172,7 @@ async function retryWithBackoff(fn, maxRetries = CONFIG.MAX_RETRIES, delays = CO
         try {
             return await fn();
         } catch (error) {
+            if (error instanceof PermanentError) throw error;
             lastError = error;
             if (attempt < maxRetries) {
                 const delay = delays[Math.min(attempt, delays.length - 1)];
@@ -216,7 +234,7 @@ const urlState = {
         return params.toString();
     },
 
-    // Keys that are always numeric/boolean; everything else (area, query,
+    // Keys that are always numeric/boolean; everything else (area, osm, query,
     // mode, palette, basemap) is kept as a plain string even if its value
     // happens to look like a number or "true"/"false" (e.g. an area
     // literally named "2000" must round-trip as text, not a number).
@@ -233,8 +251,8 @@ const urlState = {
         const params = new URLSearchParams(hash);
         const state = {};
         for (const [key, value] of params.entries()) {
-            if (this.NUMERIC_KEYS.has(key) && value !== '' && !Number.isNaN(Number(value))) {
-                state[key] = Number.parseFloat(value);
+            if (this.NUMERIC_KEYS.has(key)) {
+                if (value !== '' && Number.isFinite(Number(value))) state[key] = Number(value);
             } else if (this.BOOLEAN_KEYS.has(key)) {
                 state[key] = value === 'true';
             } else {
@@ -275,6 +293,7 @@ class CacheDB {
 
             request.onsuccess = () => {
                 this.db = request.result;
+                this.deleteExpired();
                 resolve(this.db);
             };
 
@@ -286,6 +305,25 @@ class CacheDB {
                 }
             };
         });
+    }
+
+    /**
+     * Expired entries would otherwise stay forever, unless the same query is run again
+     */
+    deleteExpired() {
+        try {
+            const maxAge = CONFIG.CACHE_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
+            const store = this.db.transaction([CONFIG.CACHE_STORE_NAME], 'readwrite').objectStore(CONFIG.CACHE_STORE_NAME);
+            const request = store.index('timestamp').openCursor(IDBKeyRange.upperBound(Date.now() - maxAge));
+            request.onsuccess = () => {
+                const cursor = request.result;
+                if (!cursor) return;
+                cursor.delete();
+                cursor.continue();
+            };
+        } catch (e) {
+            console.warn('Cache cleanup error:', e);
+        }
     }
 
     async get(key) {
@@ -392,7 +430,10 @@ class IsosmfarApp {
         // Core State
         // =================================================================
         this.map = null;
-        this.selectedArea = null;
+        this.selectedArea = null;      // Nominatim result
+        this.selectedAreaText = null;  // Content of the area field that selectedArea stands for
+        this.sharedArea = null;        // {id, text} from the URL. Older links have no id
+        this.isReady = false;          // Set once the state has been restored
         this.lastResults = null;
         this.searchTimeout = null;
 
@@ -459,6 +500,8 @@ class IsosmfarApp {
         // =================================================================
         this.draggingCursor = null;
         this.sliderRefs = {}; // type -> {cursor, track}, populated by initSlider()
+        this.messageTimer = null;
+        this.statusTimer = null;
         this.voronoiUpdateTimer = null;
 
         // Create throttled visualization update for slider drag performance
@@ -473,6 +516,7 @@ class IsosmfarApp {
         // Current palette selection (loaded from storage or default)
         this.currentPalette = storage.get(CONFIG.STORAGE_KEYS.PALETTE, 'blue');
 
+        this.sanitizeState();
         this.init();
     }
 
@@ -510,9 +554,25 @@ class IsosmfarApp {
 
             // Restore UI to match loaded state
             this.restoreUIFromState();
+            this.isReady = true;
             // Auto-execute query if URL has area and query
             this.autoExecuteFromURL();
         });
+    }
+
+    /**
+     * Links and stored preferences can hold values that no longer exist, or never did
+     */
+    sanitizeState() {
+        if (!['distance', 'density', 'idw', 'heat'].includes(this.visualizationMode)) this.visualizationMode = 'distance';
+        if (!Object.hasOwn(this.colorPalettes, this.currentPalette)) this.currentPalette = 'blue';
+        if (!['standard', 'humanitarian', 'carto-light'].includes(this.currentBasemap)) this.currentBasemap = 'standard';
+
+        const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+        this.transparency = clamp(this.transparency, 0, 1);
+        this.idwPower = clamp(this.idwPower, 1, 5);
+        this.heatBandwidth = clamp(this.heatBandwidth, 0.1, 1);
+        this.voronoiCoalesceKm = clamp(this.voronoiCoalesceKm, 0, CONFIG.MAX_VORONOI_COALESCE_KM);
     }
 
     /**
@@ -526,7 +586,7 @@ class IsosmfarApp {
         this.loadedFromURL = !!(urlParams.area && urlParams.query);
 
         // Store initial map position for initMap() to use
-        this.initialMapCenter = urlParams.lat !== undefined && urlParams.lng !== undefined
+        this.initialMapCenter = Math.abs(urlParams.lat) <= 90 && urlParams.lng !== undefined
             ? [urlParams.lng, urlParams.lat]
             : null;
         this.initialMapZoom = urlParams.zoom !== undefined ? urlParams.zoom : null;
@@ -560,9 +620,15 @@ class IsosmfarApp {
             this.voronoiCoalesceKm = urlParams.coalesce;
         }
 
+        this.sanitizeState();
+
         // Restore area and query inputs
         if (urlParams.area) {
             document.getElementById('area').value = urlParams.area;
+            this.sharedArea = {
+                id: /^[NWR]\d+$/.test(urlParams.osm) ? urlParams.osm : null,
+                text: urlParams.area.trim()
+            };
         }
         if (urlParams.query) {
             document.getElementById('query').value = urlParams.query;
@@ -683,14 +749,19 @@ class IsosmfarApp {
      * Save current state to both URL and localStorage
      */
     saveState() {
-        // Don't save state if map isn't loaded yet
-        if (!this.map || !this.map.loaded()) {
+        // The URL still holds the state to restore
+        if (!this.isReady) {
             return;
         }
 
-        // Get current map position
+        // Get current map position. While the map flies to a new area there isn't any
+        // worth sharing: a link without position shows the whole area.
         const center = this.map.getCenter();
-        const zoom = this.map.getZoom();
+        const position = this.map.isMoving() ? {} : {
+            lat: center.lat.toFixed(4),
+            lng: center.lng.toFixed(4),
+            zoom: this.map.getZoom().toFixed(2)
+        };
 
         const state = {
             mode: this.visualizationMode,
@@ -702,15 +773,16 @@ class IsosmfarApp {
             heatBandwidth: this.heatBandwidth,
             voronoi: this.showVoronoiBorders,
             coalesce: this.voronoiCoalesceKm,
-            lat: center.lat.toFixed(4),
-            lng: center.lng.toFixed(4),
-            zoom: zoom.toFixed(2)
+            ...position
         };
 
         // Add area and query if present
         const area = document.getElementById('area').value;
         const query = document.getElementById('query').value;
         if (area) state.area = area;
+        // Many places share a name: the OSM object tells which one this is
+        const areaId = this.getAreaId(area.trim());
+        if (areaId) state.osm = areaId;
         if (query) state.query = query;
 
         // Save to URL
@@ -777,7 +849,10 @@ class IsosmfarApp {
                 voronoiControls.classList.remove('active');
             }
 
+            // Only computed on demand
+            if (this.showVoronoiBorders && !this.voronoiGeoJSON) this.recomputeVoronoi();
             this.updateVoronoiOverlay();
+            this.saveState();
         });
     }
 
@@ -1073,6 +1148,8 @@ class IsosmfarApp {
             // Round to appropriate precision based on scale
             if (this.maxDistanceKm < 1) {
                 this.maxDistanceKm = Math.round(this.maxDistanceKm * 100) / 100;
+            } else if (this.maxDistanceKm < 10) {
+                this.maxDistanceKm = Math.round(this.maxDistanceKm * 10) / 10;
             } else {
                 this.maxDistanceKm = Math.round(this.maxDistanceKm);
             }
@@ -1189,14 +1266,7 @@ class IsosmfarApp {
     }
 
     updateSliderValues() {
-        // Display distance with appropriate units
-        let distanceText;
-        if (this.maxDistanceKm < 1) {
-            distanceText = `${Math.round(this.maxDistanceKm * 1000)} m`;
-        } else {
-            distanceText = `${Math.round(this.maxDistanceKm)} km`;
-        }
-        document.getElementById('distance-value').textContent = distanceText;
+        document.getElementById('distance-value').textContent = formatDistance(this.maxDistanceKm);
         document.getElementById('transparency-value').textContent = `${Math.round(this.transparency * 100)}%`;
     }
 
@@ -1401,9 +1471,65 @@ class IsosmfarApp {
 
     selectArea(area) {
         this.selectedArea = area;
-        document.getElementById('area').value = area.display_name.split(',')[0];
+        this.selectedAreaText = area.display_name.split(',')[0].trim();
+        document.getElementById('area').value = this.selectedAreaText;
         this.hideDropdown();
+        this.fitArea(area);
+    }
 
+    /**
+     * Identify an area by its OSM object, in Nominatim's notation: R12345 for a
+     * relation, W12345 for a way, N12345 for a node
+     * @param {string} text - Content of the area field
+     * @returns {string|null} null if the text doesn't match a known area
+     */
+    getAreaId(text) {
+        if (this.selectedArea && text === this.selectedAreaText) {
+            const { osm_type: type, osm_id: id } = this.selectedArea;
+            return type && id ? type[0].toUpperCase() + id : null;
+        }
+        return this.sharedArea && text === this.sharedArea.text ? this.sharedArea.id : null;
+    }
+
+    /**
+     * Find the area that the area field stands for: the one already selected, the one
+     * identified by a shared link, or else the best match for the text
+     * @param {string} text - Content of the area field
+     */
+    async resolveArea(text) {
+        if (this.selectedArea && text === this.selectedAreaText) return;
+
+        const queryNominatim = (url) => retryWithBackoff(async () => {
+            const response = await fetch(`${url}&format=jsonv2&polygon_geojson=1`);
+            if (!response.ok) {
+                throw new Error(`Nominatim API error: ${response.status} ${response.statusText}`);
+            }
+            return await response.json();
+        });
+
+        let areas = [];
+        const sharedId = this.getAreaId(text);
+        if (sharedId) {
+            areas = await queryNominatim(`${CONFIG.NOMINATIM_LOOKUP_URL}?osm_ids=${encodeURIComponent(sharedId)}`);
+        }
+        // The object may have been deleted since the link was shared
+        if (areas.length === 0) {
+            areas = await queryNominatim(`${CONFIG.NOMINATIM_API_URL}?q=${encodeURIComponent(text)}&limit=1`);
+        }
+        if (areas.length === 0) {
+            throw new Error('Area not found');
+        }
+
+        this.selectedArea = areas[0];
+        this.selectedAreaText = text;
+
+        // A shared link comes with its own map position, for its own area
+        const hasPosition = this.initialMapCenter && text === this.sharedArea?.text;
+        this.initialMapCenter = null;
+        if (!hasPosition) this.fitArea(this.selectedArea);
+    }
+
+    fitArea(area) {
         if (area.boundingbox) {
             const bounds = [
                 [Number.parseFloat(area.boundingbox[2]), Number.parseFloat(area.boundingbox[0])],
@@ -1689,20 +1815,13 @@ class IsosmfarApp {
             // Don't process these as they won't work
         }
 
-        // Auto-quote keys with special characters (like colons) if not already quoted
-        // e.g., recycling:glass=yes → "recycling:glass"=yes
-        query = query.replace(/\b([a-zA-Z_][a-zA-Z0-9_:]*:[a-zA-Z0-9_:]+)(?=\s*[=!~])/g, '"$1"');
-
-        // Handle multiple conditions with 'and' or comma (but only if not already bracketed)
         if (!query.includes('[')) {
-            if (query.includes(' and ')) {
-                const parts = query.split(' and ').map(p => p.trim());
-                return parts.map(part => `[${part}]`).join('');
-            } else if (query.includes(', ')) {
-                const parts = query.split(', ').map(p => p.trim());
-                return parts.map(part => `[${part}]`).join('');
-            }
+            return this.splitConditions(query).map(condition => `[${this.quoteCondition(condition)}]`).join('');
         }
+
+        // Auto-quote keys with special characters (like colons) if not already quoted
+        // e.g., [recycling:glass=yes] → ["recycling:glass"=yes]
+        query = query.replace(/(?<!")\b([a-zA-Z_][a-zA-Z0-9_:]*:[a-zA-Z0-9_:]+)(?=\s*[=!~])/g, '"$1"');
 
         // Check if the query starts with [ and ends with ]
         const hasOuterBrackets = query.startsWith('[') && query.endsWith(']');
@@ -1711,12 +1830,50 @@ class IsosmfarApp {
             // Already properly bracketed - use as-is
             return query;
         } else {
-            // No outer brackets or partial brackets - wrap the whole thing
+            // Partial brackets - wrap the whole thing
             return `[${query}]`;
         }
     }
 
+    /**
+     * Split "a=b and c=d" or "a=b, c=d" into conditions. Separators between quotes
+     * don't count, nor does a comma without a space unless a condition follows, so
+     * that opening_hours=08:00-12:00,14:00-18:00 stays in one piece.
+     */
+    splitConditions(query) {
+        const separator = /\s+and\s+|\s*,\s+|\s*,(?=!?["\w:.-]+(?:!?[=~]))/gi;
+        const masked = query.replace(/"[^"]*"/g, quoted => '_'.repeat(quoted.length));
+
+        const conditions = [];
+        let start = 0;
+        for (const match of masked.matchAll(separator)) {
+            conditions.push(query.slice(start, match.index));
+            start = match.index + match[0].length;
+        }
+        conditions.push(query.slice(start));
+        return conditions.map(condition => condition.trim()).filter(Boolean);
+    }
+
+    /**
+     * Quote what Overpass wouldn't accept bare in a condition: name=Saint Denis
+     * becomes name="Saint Denis"
+     */
+    quoteCondition(condition) {
+        const [, negation, key, operator = '', rawValue = ''] = condition.match(/^(!?)\s*("[^"]*"|[^=!~]+)(?:(!?[=~])([^]*))?$/) ?? [];
+        if (!key) return condition; // Leave it to Overpass to explain what's wrong
+
+        const quote = (text) => (/^(\w+|".*")$/.test(text) ? text : `"${text.replace(/["\\]/g, '\\$&')}"`);
+        // A regular expression can be followed by ",i" to ignore case
+        const [, value, flag] = rawValue.trim().match(/^([^]*?)(,\s*i)?$/);
+        const isRegex = operator.endsWith('~');
+        return negation + quote(key.trim()) + operator +
+            (operator ? quote(isRegex ? value : rawValue.trim()) + (isRegex && flag ? flag : '') : '');
+    }
+
     async generate() {
+        const button = document.getElementById('generate');
+        if (button.disabled) return; // The results of overlapping runs would mix
+        button.disabled = true;
         try {
             this.showStatus('Starting generation...');
             await new Promise(resolve => setTimeout(resolve, 50)); // Allow UI update
@@ -1726,6 +1883,7 @@ class IsosmfarApp {
 
             if (!rawQuery || !areaName) {
                 this.showMessage('Please enter both query and area', 'error');
+                this.hideStatus();
                 return;
             }
 
@@ -1741,35 +1899,10 @@ class IsosmfarApp {
             this.showStatus('Searching for area...');
             await new Promise(resolve => setTimeout(resolve, 50));
 
-            if (!this.selectedArea || !this.selectedArea.display_name.toLowerCase().includes(areaName.toLowerCase())) {
-                const areas = await retryWithBackoff(async () => {
-                    const response = await fetch(
-                        `${CONFIG.NOMINATIM_API_URL}?` +
-                        `format=jsonv2&q=${encodeURIComponent(areaName)}&` +
-                        `limit=1&polygon_geojson=1`
-                    );
-
-                    if (!response.ok) {
-                        throw new Error(`Nominatim API error: ${response.status} ${response.statusText}`);
-                    }
-
-                    return await response.json();
-                });
-
-                if (areas.length === 0) {
-                    throw new Error('Area not found');
-                }
-
-                this.selectedArea = areas[0];
-
-                // Check if we got the full geometry
-                if (!this.selectedArea.geojson) {
-                    console.warn('No detailed boundary geometry received, will use bounding box');
-                }
-            }
+            await this.resolveArea(areaName);
 
             const areaSelector = this.determineAreaSelector(this.selectedArea);
-            const boundary = this.selectedArea.geojson || this.makeBoundingBox(this.selectedArea.boundingbox);
+            const boundary = this.getBoundary(this.selectedArea);
 
             const areaSizeKm2 = turf.area(boundary) / 1000000;
 
@@ -1792,7 +1925,7 @@ class IsosmfarApp {
 
             // Calculate max distance limit based on area
             const previousMaxDistanceLimit = this.maxDistanceLimit;
-            this.maxDistanceLimit = Math.round(Math.sqrt(areaSizeKm2) * 0.5);
+            this.maxDistanceLimit = this.computeMaxDistanceLimit(areaSizeKm2);
 
             // Preserve values loaded from URL or set by user
             // If loaded from URL (this.loadedFromURL) or regenerating (previousMaxDistanceLimit !== null)
@@ -1801,7 +1934,7 @@ class IsosmfarApp {
                 this.maxDistanceKm = Math.max(CONFIG.MIN_DISTANCE_KM, Math.min(this.maxDistanceKm, this.maxDistanceLimit));
             } else {
                 // First generation without URL params - use default
-                const defaultDistance = this.maxDistanceLimit * CONFIG.DEFAULT_RADIUS_PERCENT;
+                const defaultDistance = Number((this.maxDistanceLimit * CONFIG.DEFAULT_RADIUS_PERCENT).toPrecision(2));
                 this.maxDistanceKm = Math.max(CONFIG.MIN_DISTANCE_KM, Math.min(defaultDistance, this.maxDistanceLimit));
             }
 
@@ -1813,7 +1946,7 @@ class IsosmfarApp {
             const percent = Math.max(0, Math.min(100, logPosition * 100));
             document.getElementById('distance-cursor').style.left = percent + '%';
             document.getElementById('distance-cursor').setAttribute('aria-valuemax', String(this.maxDistanceLimit));
-            document.getElementById('max-km-label').textContent = `${this.maxDistanceLimit} km`;
+            document.getElementById('max-km-label').textContent = formatDistance(this.maxDistanceLimit);
             this.updateSliderValues();
 
             document.getElementById('advanced-controls').style.display = 'block';
@@ -1834,8 +1967,10 @@ class IsosmfarApp {
             this.showStatus('Rendering visualization...');
             await new Promise(resolve => setTimeout(resolve, 50));
 
-            // Compute Voronoi diagram in worker (non-blocking)
-            this.computeVoronoiAsync(features, bounds, boundary);
+            // Compute Voronoi diagram in worker (non-blocking), or later if it isn't shown
+            this.voronoiRequestId++; // Discard the diagram of the previous results, if still in progress
+            this.voronoiGeoJSON = null;
+            if (this.showVoronoiBorders) this.recomputeVoronoi();
 
             try {
                 this.renderWebGL(features, boundary, bounds);
@@ -1845,12 +1980,12 @@ class IsosmfarApp {
             }
 
             this.lastResults = { features, boundary, bounds };
+            this.saveState();
 
             document.getElementById('export-png').disabled = false;
 
             this.showStatus('✓ Complete!');
-            await new Promise(resolve => setTimeout(resolve, 1500));
-            this.hideStatus();
+            this.hideStatus(1500 + CONFIG.STATUS_HIDE_DELAY_MS);
 
         } catch (error) {
             console.error('Error in generate():', error);
@@ -1860,8 +1995,20 @@ class IsosmfarApp {
             this.showMessage(errorMsg, 'error');
 
             this.showStatus('❌ Error: ' + errorMsg);
-            setTimeout(() => this.hideStatus(), 5000);
+            this.hideStatus(5000);
+        } finally {
+            button.disabled = false;
         }
+    }
+
+    /**
+     * Upper end of the radius slider, on a scale with the area: half its
+     * characteristic dimension
+     */
+    computeMaxDistanceLimit(areaSizeKm2) {
+        const limit = Math.sqrt(areaSizeKm2) * 0.5;
+        if (limit >= 10) return Math.round(limit);
+        return Math.max(CONFIG.MIN_DISTANCE_LIMIT_KM, Number(limit.toPrecision(2)));
     }
 
     recomputeVoronoi() {
@@ -1882,8 +2029,19 @@ class IsosmfarApp {
         });
     }
 
+    /**
+     * Polygon of an area, or its bounding box when Nominatim only knows a point or a line
+     */
+    getBoundary(area) {
+        return this.isPolygonal(area.geojson) ? area.geojson : this.makeBoundingBox(area.boundingbox);
+    }
+
+    isPolygonal(geometry) {
+        return geometry?.type === 'Polygon' || geometry?.type === 'MultiPolygon';
+    }
+
     makeBoundingBox(bbox) {
-        const [minLat, maxLat, minLon, maxLon] = bbox.map(parseFloat);
+        const [minLat, maxLat, minLon, maxLon] = bbox.map(Number.parseFloat);
         return {
             type: 'Polygon',
             coordinates: [[
@@ -1899,23 +2057,24 @@ class IsosmfarApp {
     /**
      * Determine how to select the query area in Overpass QL.
      * Overpass area IDs are derived differently per OSM element type:
-     * relations use 3600000000+id, ways use 2400000000+id. Nodes (and
-     * anything else Nominatim might return) have no Overpass "area" at
-     * all, so fall back to a bounding-box filter instead.
+     * relations use 3600000000+id, ways use 2400000000+id. Nodes, open ways
+     * such as streets, and anything else Nominatim might return have no
+     * Overpass "area" at all, so fall back to a bounding-box filter instead.
      * @param {Object} area - Nominatim result (osm_type, osm_id, boundingbox)
      * @returns {{type: 'area', areaId: number} | {type: 'bbox', bbox: number[]}}
      */
     determineAreaSelector(area) {
         const osmId = Number.parseInt(area.osm_id, 10);
+        const hasArea = !area.geojson || this.isPolygonal(area.geojson);
 
-        if (area.osm_type === 'relation') {
+        if (hasArea && area.osm_type === 'relation') {
             return { type: 'area', areaId: 3600000000 + osmId };
         }
-        if (area.osm_type === 'way') {
+        if (hasArea && area.osm_type === 'way') {
             return { type: 'area', areaId: 2400000000 + osmId };
         }
 
-        // Node or unknown type - no Overpass area concept, use bbox instead
+        // No Overpass area concept, use bbox instead
         const [minLat, maxLat, minLon, maxLon] = area.boundingbox.map(Number.parseFloat);
         return { type: 'bbox', bbox: [minLat, minLon, maxLat, maxLon] }; // [south, west, north, east]
     }
@@ -1931,7 +2090,7 @@ class IsosmfarApp {
         const areaKeyPart = areaSelector.type === 'area'
             ? `area_${areaSelector.areaId}`
             : `bbox_${areaSelector.bbox.join(',')}`;
-        const cacheKey = `overpass_${areaKeyPart}_${query}`;
+        const cacheKey = `${CONFIG.CACHE_KEY_PREFIX}${areaKeyPart}_${query}`;
 
         // Try cache first
         const cachedData = await this.cache.get(cacheKey);
@@ -1961,15 +2120,17 @@ class IsosmfarApp {
             );`;
         }
 
-        // Build Overpass query
+        // Build Overpass query. The final count isn't there for its value, but as proof
+        // that the results are complete - see parseCSV()
         const overpassQuery = `
-            [out:csv(::id,::lat,::lon)][timeout:${CONFIG.OVERPASS_TIMEOUT}];
+            [out:csv(::id,::lat,::lon,::count)][timeout:${CONFIG.OVERPASS_TIMEOUT}];
             ${selectionClause}
             out center;
+            out count;
         `;
 
         // Fetch with retry logic
-        const csv = await retryWithBackoff(async () => {
+        const features = await retryWithBackoff(async () => {
             const response = await fetch(CONFIG.OVERPASS_API_URL, {
                 method: 'POST',
                 body: `data=${encodeURIComponent(overpassQuery)}`,
@@ -1978,29 +2139,56 @@ class IsosmfarApp {
                 }
             });
 
+            if (response.status === 400) {
+                throw new PermanentError(`Overpass rejected the query - ${this.parseOverpassError(await response.text()) || 'syntax error'}`);
+            }
             if (!response.ok) {
                 throw new Error(`Overpass API error: ${response.status} ${response.statusText}`);
             }
 
-            return await response.text();
+            return this.parseCSV(await response.text());
         });
 
-        // Parse results
-        const features = this.parseCSV(csv);
-
-        // Cache the results
-        await this.cache.set(cacheKey, features);
+        // Not finding anything is cheap to check again, and may result from data being fixed
+        if (features.length > 0) await this.cache.set(cacheKey, features);
 
         return features;
     }
 
+    /**
+     * Extract the messages from an Overpass error page
+     * @returns {string} Empty if there are none
+     */
+    parseOverpassError(html) {
+        const entities = { '&quot;': '"', '&#039;': "'", '&apos;': "'", '&lt;': '<', '&gt;': '>', '&amp;': '&' };
+        return [...html.matchAll(/Error<\/strong>:([^<]*)/g)]
+            .map(match => match[1].replace(/&[#\w]+;/g, entity => entities[entity] ?? entity).trim())
+            .join(' ');
+    }
+
+    /**
+     * Parse Overpass results.
+     *
+     * Overpass can report failures with a success status: as an error page, or, when it
+     * runs out of time or memory halfway, by cutting the CSV short without a word. The
+     * query therefore ends with a count, which only comes if everything went well.
+     */
     parseCSV(csv) {
         const lines = csv.trim().split('\n');
+        if (!lines[0].startsWith('@id')) {
+            throw new Error(`Overpass API error: ${this.parseOverpassError(csv) || 'unexpected response'}`);
+        }
+
         const features = [];
         const seen = new Set();
+        let isComplete = false;
 
         for (let i = 1; i < lines.length; i++) {
             const parts = lines[i].split('\t');
+            if (parts[3]?.trim()) {
+                isComplete = true;
+                continue;
+            }
             if (parts.length >= 3) {
                 const lat = Number.parseFloat(parts[1]);
                 const lon = Number.parseFloat(parts[2]);
@@ -2014,6 +2202,9 @@ class IsosmfarApp {
             }
         }
 
+        if (!isComplete) {
+            throw new PermanentError('Overpass ran out of time or memory before the end. Try a smaller area or a more selective query.');
+        }
         return features;
     }
 
@@ -2738,7 +2929,8 @@ class IsosmfarApp {
     showStats(stats) {
         document.getElementById('stats').style.display = 'block';
         document.getElementById('feature-count').textContent = `Features found: ${stats.featureCount}`;
-        document.getElementById('area-size').textContent = `Area size: ${Math.round(stats.areaSizeKm2)} km²`;
+        const areaSize = stats.areaSizeKm2 < 10 ? stats.areaSizeKm2.toPrecision(2) : Math.round(stats.areaSizeKm2);
+        document.getElementById('area-size').textContent = `Area size: ${areaSize} km²`;
         document.getElementById('computed-max-distance').textContent = `Feature density: ${stats.density.toFixed(3)}/km²`;
     }
 
@@ -2797,17 +2989,19 @@ class IsosmfarApp {
      * @param {string} text - Status message to display
      */
     showStatus(text) {
+        clearTimeout(this.statusTimer);
         document.getElementById('status').classList.add('active');
         document.getElementById('status-text').textContent = text;
     }
 
     /**
-     * Hide status bar with configured delay
+     * Hide status bar after a delay
      */
-    hideStatus() {
-        setTimeout(() => {
+    hideStatus(delay = CONFIG.STATUS_HIDE_DELAY_MS) {
+        clearTimeout(this.statusTimer);
+        this.statusTimer = setTimeout(() => {
             document.getElementById('status').classList.remove('active');
-        }, CONFIG.STATUS_HIDE_DELAY_MS);
+        }, delay);
     }
 
     /**
@@ -2823,7 +3017,8 @@ class IsosmfarApp {
         div.textContent = text;
         messages.appendChild(div);
         const timeout = type === 'error' ? CONFIG.ERROR_MESSAGE_TIMEOUT_MS : CONFIG.MESSAGE_TIMEOUT_MS;
-        setTimeout(() => {
+        clearTimeout(this.messageTimer);
+        this.messageTimer = setTimeout(() => {
             messages.innerHTML = '';
         }, timeout);
     }
