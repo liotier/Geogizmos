@@ -342,7 +342,7 @@ class CacheDB {
                     const age = Date.now() - result.timestamp;
                     const maxAge = CONFIG.CACHE_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
                     if (age > maxAge) {
-                        this.delete(key); // Clean up expired entry
+                        void this.delete(key); // Clean up expired entry
                         resolve(null);
                     } else {
                         resolve(result.data);
@@ -645,7 +645,7 @@ class IsosmfarApp {
         if (urlParams.area && urlParams.query) {
             // Small delay to ensure all initialization is complete
             setTimeout(() => {
-                this.generate();
+                void this.generate(); // Reports its own errors
             }, 200);
         }
     }
@@ -1355,7 +1355,7 @@ class IsosmfarApp {
             }
 
             this.searchTimeout = setTimeout(() => {
-                this.searchArea(query);
+                void this.searchArea(query); // Reports its own errors
             }, CONFIG.SEARCH_DEBOUNCE_MS);
         });
 
@@ -1375,7 +1375,7 @@ class IsosmfarApp {
             }
 
             this.querySearchTimeout = setTimeout(() => {
-                this.searchQueryTags(tagInfo, cursorPos);
+                void this.searchQueryTags(tagInfo, cursorPos); // Handles its own errors
             }, 300);
         });
 
@@ -1491,7 +1491,7 @@ class IsosmfarApp {
             const { osm_type: type, osm_id: id } = this.selectedArea;
             return type && id ? type[0].toUpperCase() + id : null;
         }
-        return this.sharedArea && text === this.sharedArea.text ? this.sharedArea.id : null;
+        return text === this.sharedArea?.text ? this.sharedArea.id : null;
     }
 
     /**
@@ -1824,7 +1824,7 @@ class IsosmfarApp {
 
         // Auto-quote keys with special characters (like colons) if not already quoted
         // e.g., [recycling:glass=yes] → ["recycling:glass"=yes]
-        query = query.replace(/(?<!")\b([a-zA-Z_][a-zA-Z0-9_:]*:[a-zA-Z0-9_:]+)(?=\s*[=!~])/g, '"$1"');
+        query = query.replace(/(?<!["\w:])[a-z_][\w:]*(?=\s*[=!~])/gi, key => (key.includes(':') ? `"${key}"` : key));
 
         // Check if the query starts with [ and ends with ]
         const hasOuterBrackets = query.startsWith('[') && query.endsWith(']');
@@ -1844,7 +1844,7 @@ class IsosmfarApp {
      * that opening_hours=08:00-12:00,14:00-18:00 stays in one piece.
      */
     splitConditions(query) {
-        const separator = /\s+and\s+|\s*,\s+|\s*,(?=!?["\w:.-]+(?:!?[=~]))/gi;
+        const separator = /\sand\s|,\s|,(?=!?["\w:.-]+!?[=~])/gi;
         const masked = query.replace(/"[^"]*"/g, quoted => '_'.repeat(quoted.length));
 
         const conditions = [];
@@ -1862,15 +1862,23 @@ class IsosmfarApp {
      * becomes name="Saint Denis"
      */
     quoteCondition(condition) {
-        const [, negation, key, operator = '', rawValue = ''] = condition.match(/^(!?)\s*("[^"]*"|[^=!~]+)(?:(!?[=~])([^]*))?$/) ?? [];
-        if (!key) return condition; // Leave it to Overpass to explain what's wrong
+        const [negatedKey] = /^!?(?:"[^"]*"|[^"=!~]+)/.exec(condition) ?? [''];
+        const key = negatedKey.replace('!', '').trim();
+        const rest = condition.slice(negatedKey.length).trimStart();
+        const [operator] = /^!?[=~]/.exec(rest) ?? [''];
+        const value = rest.slice(operator.length).trim();
+        if (!key || (value && !operator)) return condition; // Leave it to Overpass to explain what's wrong
 
-        const quote = (text) => (/^(\w+|".*")$/.test(text) ? text : `"${text.replace(/["\\]/g, '\\$&')}"`);
+        const quote = (text) => {
+            if (/^(?:\w+|".*")$/.test(text)) return text;
+            return `"${text.replaceAll('\\', String.raw`\\`).replaceAll('"', String.raw`\"`)}"`;
+        };
+        const negation = condition.startsWith('!') ? '!' : '';
+        if (!operator) return negation + quote(key);
+
         // A regular expression can be followed by ",i" to ignore case
-        const [, value, flag] = rawValue.trim().match(/^([^]*?)(,\s*i)?$/);
-        const isRegex = operator.endsWith('~');
-        return negation + quote(key.trim()) + operator +
-            (operator ? quote(isRegex ? value : rawValue.trim()) + (isRegex && flag ? flag : '') : '');
+        const [flag] = (operator.endsWith('~') && /,\s*i$/.exec(value)) || [''];
+        return negation + quote(key) + operator + quote(value.slice(0, value.length - flag.length)) + flag;
     }
 
     async generate() {
