@@ -113,17 +113,18 @@ export class DamGeometry {
     }
 
     /**
-     * Get approximate cell area in m²
+     * Area in m² of the cells of one DEM row.
+     * Web Mercator stretches distances by 1/cos(latitude) along both axes, so the
+     * area of a cell shrinks with the square of the cosine.
      */
-    static getCellArea(demData, damLine) {
-        const zoom = demData.zoom;
-        const resolution = 40075016.686 / Math.pow(2, zoom) / CONFIG.dem.tileSize;
+    static getCellArea(demData, row) {
+        const tilesAcross = Math.pow(2, demData.zoom);
+        const resolution = 40075016.686 / tilesAcross / CONFIG.dem.tileSize;
 
-        // Adjust for latitude
-        const center = globalThis.turf.center(damLine);
-        const lat = center.geometry.coordinates[1];
-        const latAdjustment = Math.cos(lat * Math.PI / 180);
+        // tileBounds describes the current grid, so rows count from its north edge
+        const tileY = demData.tileBounds[1] + (row + 0.5) / CONFIG.dem.tileSize;
+        const cosLat = 1 / Math.cosh(Math.PI * (1 - 2 * tileY / tilesAcross));
 
-        return resolution * resolution * latAdjustment;
+        return (resolution * cosLat) ** 2;
     }
 }
