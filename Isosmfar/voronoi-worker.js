@@ -116,6 +116,15 @@ function coalescePoints(features, distanceKm) {
     return coalescedFeatures;
 }
 
+// Web Mercator ordinate, scaled like degrees of longitude. Its inverse, below.
+function latToMercator(lat) {
+    const clampedLat = Math.max(-85.051129, Math.min(85.051129, lat));
+    return Math.asinh(Math.tan(clampedLat * Math.PI / 180)) * 180 / Math.PI;
+}
+function mercatorToLat(y) {
+    return Math.atan(Math.sinh(y * Math.PI / 180)) * 180 / Math.PI;
+}
+
 function computeVoronoi(features, bounds, boundary, voronoiCoalesceKm) {
     const coalescedFeatures = coalescePoints(features, voronoiCoalesceKm);
 
@@ -123,7 +132,9 @@ function computeVoronoi(features, bounds, boundary, voronoiCoalesceKm) {
         ? `${features.length} points → ${coalescedFeatures.length} clusters`
         : '';
 
-    const points = coalescedFeatures.map(f => [f.lon, f.lat]);
+    // Bisectors must be drawn on a conformal projection: in raw degrees, a degree of
+    // longitude would count for as much as a degree of latitude
+    const points = coalescedFeatures.map(f => [f.lon, latToMercator(f.lat)]);
 
     if (points.length < 3) {
         return {
@@ -134,7 +145,8 @@ function computeVoronoi(features, bounds, boundary, voronoiCoalesceKm) {
     }
 
     const delaunay = d3.Delaunay.from(points);
-    const voronoi = delaunay.voronoi(bounds);
+    const [west, south, east, north] = bounds;
+    const voronoi = delaunay.voronoi([west, latToMercator(south), east, latToMercator(north)]);
 
     let boundaryFeature = null;
     try {
@@ -154,7 +166,7 @@ function computeVoronoi(features, bounds, boundary, voronoiCoalesceKm) {
         const cell = voronoi.cellPolygon(i);
         if (cell && cell.length > 2) {
             try {
-                const cellCoords = [...cell];
+                const cellCoords = cell.map(([x, y]) => [x, mercatorToLat(y)]);
                 if (cellCoords[0][0] !== cellCoords.at(-1)[0] ||
                     cellCoords[0][1] !== cellCoords.at(-1)[1]) {
                     cellCoords.push(cellCoords[0]);

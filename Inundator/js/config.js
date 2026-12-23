@@ -60,7 +60,17 @@ export const CONFIG = {
         edgeProximityThreshold: 500,
 
         // Check growth/stagnation/area every N iterations
-        layerCheckInterval: 5000
+        layerCheckInterval: 5000,
+
+        // Water held by a dam can't stand on ground lower than the dam's foot. The
+        // side that floods this many cells more than this many meters below the
+        // foot is therefore downstream, and is no longer followed.
+        belowFootMarginM: 10,
+        downstreamCells: 200,
+
+        // Beyond this area (km²) of such ground, the retained side is leaking too.
+        // Generous, because an open-pit mine or a karst depression may lie upstream.
+        leakAreaKm2: 2
     },
 
     // Dam Configuration

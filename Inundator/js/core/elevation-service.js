@@ -328,7 +328,7 @@ export class ElevationService {
         console.log(`DEM fetch: zoom=${zoom}, tiles=${tilesX}x${tilesY}, dimensions=${width}x${height}, origin offset=(${minX}, ${minY})`);
 
         if (width * height > CONFIG.dem.maxCells) {
-            throw new Error('Area too large. Please zoom in or reduce the reservoir size.');
+            throw new Error('the lake extends beyond the terrain this app can load at once. Place both ends of the dam lower on the slopes to lower the water level.');
         }
 
         // Create combined elevation array

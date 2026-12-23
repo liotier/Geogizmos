@@ -1,16 +1,15 @@
 /**
  * Flood Fill Worker
- * User's algorithm:
  * - Highest dam endpoint doesn't need extending (already on slope)
  * - Dam is level at height of highest endpoint
  * - Extend only from lower endpoint until hitting cell higher than dam
- * - Seed from middle of dam, flood all cells below (dam level - 1m)
- * - Real-time upstream/downstream partitioning to prune runaway flooding
- * - Cache dam geometry on first calculation, reuse on DEM expansions (don't recalculate!)
- * - Stateful continuation: preserve flood state across DEM expansions (don't restart!)
+ * - Seed the lowest ground next to the dam on each side, flood all cells below (dam level - 1m)
+ * - The side that runs down below the foot of the dam is downstream: drop it, finish the other
+ * - Stateless between jobs: everything a resumed flood needs, dam geometry included,
+ *   travels in resumeState across DEM expansions
  */
 
-const WORKER_VERSION = "2024.11.20.stateful";
+const WORKER_VERSION = "2026.12.23";
 
 // Cell state values for ternary flood-fill
 // Instead of binary flooded/not-flooded, we track which side of the dam each cell is on
@@ -34,11 +33,15 @@ const CONFIG = {
     noDataValue: -9999,
     safetyMargin: 1.0,        // Meters below dam crest to stop flooding
     layerCheckInterval: 5000,  // Check for stagnation every N cells
-    maxReservoirAreaKm2: 1000  // Maximum reasonable reservoir area (safety limit)
+    maxReservoirAreaKm2: 1000, // Maximum reasonable reservoir area (safety limit)
+    belowFootMarginM: 10,      // Ground this far below the dam's foot can't be held by the dam...
+    downstreamCells: 200,      // ...so a side flooding this many such cells is downstream
+    leakAreaKm2: 2             // Same test on the retained side: beyond this area, it is leaking
 };
 
-// Cached dam geometry - calculated ONCE at start, reused on DEM expansions
-let cachedDamGeometry = null;
+const LEAK_MESSAGE = 'Water escapes around the dam: it does not close the valley at this water level. ' +
+    'Solutions: (1) place both ends of the dam lower on the slopes - the water level follows the higher end - or ' +
+    '(2) move the dam to a narrower section of the valley.';
 
 let debugMessageCount = 0;
 
@@ -56,6 +59,7 @@ function debugLog(msg) {
 function calculateCellArea(demData, damCells) {
     const { width, zoom, tileBounds } = demData;
 
+    // tileBounds describes the current grid, so array rows count from its north edge.
     // Get approximate latitude from dam center for area calculation
     const middleDamCell = damCells[Math.floor(damCells.length / 2)];
     const gridY = Math.floor(middleDamCell / width);
@@ -63,7 +67,7 @@ function calculateCellArea(demData, damCells) {
     // Convert grid to tile coordinates
     const [, tileNorth] = tileBounds;
     const tileSize = 256;
-    const tileY = tileNorth + (gridY + demData.minY) / tileSize;
+    const tileY = tileNorth + gridY / tileSize;
 
     // Convert tile to lat/lng
     const n = Math.pow(2, zoom);
@@ -178,30 +182,31 @@ self.addEventListener('message', function (e) {
         // Phase-relative progress: flooding is just starting (0 = start of this phase)
         self.postMessage({ progress: 0 });
 
+        const grid = `${demData.width}x${demData.height} grid`;
+        let result;
         if (resumeState) {
-            debugLog(`Worker v${WORKER_VERSION}: RESUMING from ${resumeState.iterations} iterations (${demData.width}x${demData.height} grid)`);
-            const result = resumeIncrementalFlood(demData, damCells, resumeState);
-
-            if (result !== null) {
-                self.postMessage({
-                    flooded: Array.from(result.flooded),
-                    barriers: Array.from(result.barriers),
-                    damLevel: cachedDamGeometry ? cachedDamGeometry.damLevel : null,
-                    maxWaterLevel: cachedDamGeometry ? cachedDamGeometry.maxWaterLevel : null
-                });
-            }
+            debugLog(`Worker v${WORKER_VERSION}: RESUMING from ${resumeState.iterations} iterations (${grid})`);
+            result = resumeIncrementalFlood(demData, damCells, resumeState);
         } else {
-            debugLog(`Worker v${WORKER_VERSION}: FRESH START (${demData.width}x${demData.height} grid)`);
-            const result = performIncrementalFlood(demData, damCells);
+            debugMessageCount = 0; // The debug limit is per computation
+            debugLog(`Worker v${WORKER_VERSION}: FRESH START (${grid})`);
+            result = performIncrementalFlood(demData, damCells);
+        }
 
-            if (result !== null) {
-                self.postMessage({
-                    flooded: Array.from(result.flooded),
-                    barriers: Array.from(result.barriers),
-                    damLevel: cachedDamGeometry ? cachedDamGeometry.damLevel : null,
-                    maxWaterLevel: cachedDamGeometry ? cachedDamGeometry.maxWaterLevel : null
-                });
-            }
+        if (result !== null) {
+            const { damLevel, maxWaterLevel, foot, drawnFoot, extensionCells } = result.dam;
+            self.postMessage({
+                flooded: Array.from(result.flooded),
+                barriers: Array.from(result.barriers),
+                damLevel,
+                maxWaterLevel,
+                // What the automatic extension added, so the UI can disclose it
+                dam: {
+                    heightM: damLevel - foot,
+                    drawnHeightM: damLevel - drawnFoot,
+                    extensionM: extensionCells * Math.sqrt(calculateCellArea(demData, damCells))
+                }
+            });
         }
     } catch (error) {
         self.postMessage({
@@ -214,62 +219,30 @@ self.addEventListener('message', function (e) {
  * Simple incremental flood algorithm
  * Grows layer-by-layer from dam, equally on both sides
  * Stops when water reaches dam crest minus safety margin
- * The side that stops growing (confined) is upstream
  */
 function performIncrementalFlood(demData, damCells) {
     const { width, height, data } = demData;
 
-    // Check if we already have cached dam geometry from a previous call
-    // If endpoint elevations match, this is a DEM expansion of the same dam
-    const firstCell = damCells[0];
-    const lastCell = damCells[damCells.length - 1];
-    const elev1 = data[firstCell];
-    const elev2 = data[lastCell];
+    const { barriers, damLevel, extensionCells } = extendDamToMountainside(damCells, data, width, height);
+    const maxWaterLevel = damLevel - CONFIG.safetyMargin;
 
-    let barriers, damLevel, maxWaterLevel;
-
-    if (cachedDamGeometry &&
-        Math.abs(cachedDamGeometry.elev1 - elev1) < 0.1 &&
-        Math.abs(cachedDamGeometry.elev2 - elev2) < 0.1) {
-        // Same dam - reuse cached geometry
-        damLevel = cachedDamGeometry.damLevel;
-        maxWaterLevel = cachedDamGeometry.maxWaterLevel;
-
-        // Remap cached barrier cells to new grid
-        barriers = remapBarrierToNewGrid(cachedDamGeometry.barrierOffsets, damCells, width, height);
-
-        debugLog(`Reusing cached dam geometry (DEM expansion): dam level ${damLevel.toFixed(1)}m, ${barriers.size} barrier cells`);
-    } else {
-        // New dam - calculate and cache geometry
-        debugLog(`Calculating dam geometry for first time`);
-
-        const result = extendDamToMountainside(damCells, data, width, height);
-        barriers = result.barriers;
-        damLevel = result.damLevel;
-        maxWaterLevel = damLevel - CONFIG.safetyMargin;
-
-        // Cache dam geometry for future DEM expansions
-        // Store barrier as offsets from first dam cell
-        const barrierOffsets = [];
-        const x1 = firstCell % width;
-        const y1 = Math.floor(firstCell / width);
-
-        for (let cell of barriers) {
-            const x = cell % width;
-            const y = Math.floor(cell / width);
-            barrierOffsets.push({ dx: x - x1, dy: y - y1 });
-        }
-
-        cachedDamGeometry = {
-            elev1,
-            elev2,
-            damLevel,
-            maxWaterLevel,
-            barrierOffsets
-        };
-
-        debugLog(`Cached dam geometry: endpoints ${elev1.toFixed(1)}m, ${elev2.toFixed(1)}m, dam level ${damLevel.toFixed(1)}m`);
+    // Barrier as offsets from the first dam cell, so it survives DEM expansions
+    const x1 = damCells[0] % width;
+    const y1 = Math.floor(damCells[0] / width);
+    const barrierOffsets = [];
+    for (let cell of barriers) {
+        const x = cell % width;
+        barrierOffsets.push({ dx: x - x1, dy: (cell - x) / width - y1 });
     }
+
+    const dam = {
+        damLevel,
+        maxWaterLevel,
+        extensionCells,
+        barrierOffsets,
+        drawnFoot: lowestElevation(damCells, data), // Foot of the dam as drawn
+        foot: lowestElevation(barriers, data)       // Foot of the whole wall, extension included
+    };
 
     debugLog(`Starting incremental flood: water level = ${maxWaterLevel.toFixed(1)}m (dam level ${damLevel.toFixed(1)}m - 1m)`);
 
@@ -279,12 +252,12 @@ function performIncrementalFlood(demData, damCells) {
         visited[cell] = CELL_STATE.BARRIER;
     }
 
-    // Find initial seed cells (adjacent to middle of dam)
-    const seeds = findValleyFloorSeeds(damCells, barriers, data, width, height, damLevel);
+    // Find initial seed cells (lowest ground against the dam, one per side)
+    const seeds = findValleyFloorSeeds(damCells, barriers, data, width, height, maxWaterLevel);
 
     if (seeds.length === 0) {
         debugLog('ERROR: No seed cells found');
-        return { flooded: new Set(), barriers };
+        return { flooded: new Set(), barriers, dam };
     }
 
     debugLog(`Starting from ${seeds.length} seed cells at valley floor`);
@@ -331,14 +304,17 @@ function performIncrementalFlood(demData, damCells) {
         queue.push(seed);
     }
 
-    return runFloodLoop(demData, damCells, visited, queue, barriers, maxWaterLevel, {
+    return runFloodLoop(demData, damCells, visited, queue, barriers, dam, {
         iterations: 0,
         leftSideCount,
         rightSideCount,
         lastLeftSize: 0,
         lastRightSize: 0,
         leftStagnant: 0,
-        rightStagnant: 0
+        rightStagnant: 0,
+        leftBelowFoot: 0,
+        rightBelowFoot: 0,
+        downstream: null
     });
 }
 
@@ -347,29 +323,12 @@ function performIncrementalFlood(demData, damCells) {
  * This avoids restarting from scratch - just continues where we left off
  */
 function resumeIncrementalFlood(demData, damCells, resumeState) {
-    const { width, height, data } = demData;
+    const { width, height } = demData;
+    const { dam } = resumeState;
 
     debugLog(`Resuming flood: ${resumeState.leftSideCells.length} left, ${resumeState.rightSideCells.length} right, ${resumeState.queueCells.length} queued`);
 
-    // Get/remap barriers (uses existing cache)
-    const firstCell = damCells[0];
-    const lastCell = damCells[damCells.length - 1];
-    const elev1 = data[firstCell];
-    const elev2 = data[lastCell];
-
-    let barriers, maxWaterLevel;
-
-    if (cachedDamGeometry &&
-        Math.abs(cachedDamGeometry.elev1 - elev1) < 0.1 &&
-        Math.abs(cachedDamGeometry.elev2 - elev2) < 0.1) {
-        // Reuse cached geometry
-        maxWaterLevel = cachedDamGeometry.maxWaterLevel;
-        barriers = remapBarrierToNewGrid(cachedDamGeometry.barrierOffsets, damCells, width, height);
-        debugLog(`Reusing cached dam geometry: ${barriers.size} barrier cells`);
-    } else {
-        debugLog('ERROR: Dam geometry cache missing on resume - this should not happen');
-        return { flooded: new Set(), barriers: new Set() };
-    }
+    const barriers = remapBarrierToNewGrid(dam.barrierOffsets, damCells, width, height);
 
     // Create visited array and mark barriers
     const visited = new Uint8Array(width * height);
@@ -413,14 +372,17 @@ function resumeIncrementalFlood(demData, damCells, resumeState) {
     debugLog(`Remapped state: queue=${queue.length}, left=${leftSideCount}, right=${rightSideCount}`);
     debugLog(`Continuing flood from iteration ${resumeState.iterations} with ${queue.length} cells in queue`);
 
-    return runFloodLoop(demData, damCells, visited, queue, barriers, maxWaterLevel, {
+    return runFloodLoop(demData, damCells, visited, queue, barriers, dam, {
         iterations: resumeState.iterations,
         leftSideCount,
         rightSideCount,
         lastLeftSize: resumeState.lastLeftSize,
         lastRightSize: resumeState.lastRightSize,
         leftStagnant: resumeState.leftStagnant,
-        rightStagnant: resumeState.rightStagnant
+        rightStagnant: resumeState.rightStagnant,
+        leftBelowFoot: resumeState.leftBelowFoot,
+        rightBelowFoot: resumeState.rightBelowFoot,
+        downstream: resumeState.downstream
     });
 }
 
@@ -428,19 +390,33 @@ function resumeIncrementalFlood(demData, damCells, resumeState) {
  * Shared BFS flood loop used by both a fresh flood (performIncrementalFlood)
  * and a resume after DEM expansion (resumeIncrementalFlood). Grows `visited`
  * (LEFT_SIDE/RIGHT_SIDE state) from `queue`, handling progress reporting,
- * stagnation detection, DEM-edge expansion requests, and the final
- * V-shaped-valley selection.
+ * upstream/downstream detection, DEM-edge expansion requests, and the final
+ * selection.
+ *
+ * Which side is downstream? Water held by a dam cannot stand on ground lower
+ * than the foot of that dam, whereas the river below it soon does. So the first
+ * side to flood `downstreamCells` cells more than `belowFootMarginM` below the
+ * foot is downstream: it stops growing there, and the other side runs to
+ * completion. If neither side qualifies (very flat valley), the older heuristic
+ * remains: the side that stops growing while the other one doesn't is upstream.
  *
  * `counters` seeds the loop's running state: { iterations, leftSideCount,
- * rightSideCount, lastLeftSize, lastRightSize, leftStagnant, rightStagnant }.
+ * rightSideCount, lastLeftSize, lastRightSize, leftStagnant, rightStagnant,
+ * leftBelowFoot, rightBelowFoot, downstream }.
  *
- * Returns {flooded, barriers} on completion. Returns null if more DEM was
+ * Returns {flooded, barriers, dam} on completion. Returns null if more DEM was
  * requested (a needMoreDEM message has already been posted) or an error
  * occurred (an error message has already been posted) - the caller should
  * treat null as "stop, nothing more to do here".
  */
-function runFloodLoop(demData, damCells, visited, queue, barriers, maxWaterLevel, counters) {
+function runFloodLoop(demData, damCells, visited, queue, barriers, dam, counters) {
     const { width, height, data } = demData;
+    const { LEFT_SIDE, RIGHT_SIDE } = CELL_STATE;
+    const { maxWaterLevel } = dam;
+    const belowFootLevel = dam.foot - CONFIG.belowFootMarginM;
+    const cellAreaKm2 = calculateCellArea(demData, damCells) / 1000000;
+    const leakCells = CONFIG.leakAreaKm2 / cellAreaKm2;
+    const finish = (flooded) => ({ flooded, barriers, dam });
 
     let iterations = counters.iterations;
     let leftSideCount = counters.leftSideCount;
@@ -449,22 +425,24 @@ function runFloodLoop(demData, damCells, visited, queue, barriers, maxWaterLevel
     let lastRightSize = counters.lastRightSize;
     let leftStagnant = counters.leftStagnant;
     let rightStagnant = counters.rightStagnant;
+    let leftBelowFoot = counters.leftBelowFoot;
+    let rightBelowFoot = counters.rightBelowFoot;
+    let downstream = counters.downstream; // LEFT_SIDE, RIGHT_SIDE, or null while undecided
 
     while (queue.length > 0 && iterations < CONFIG.maxIterations) {
         iterations++;
 
         if (iterations % CONFIG.progressUpdateInterval === 0) {
             // Use running counters instead of scanning visited array
-            const totalCells = leftSideCount + rightSideCount;
+            const totalCells = (downstream === LEFT_SIDE ? 0 : leftSideCount) +
+                (downstream === RIGHT_SIDE ? 0 : rightSideCount);
 
             // Progress is phase-relative (0-1); the main thread composes it with
             // the DEM-fetch phase into its own display range. There is no reliable
-            // way to know how close a flood is to completion (most runs stop via
-            // stagnation detection, not the iteration cap), so approximate it as
+            // way to know how close a flood is to completion, so approximate it as
             // how close the flooded area is to the safety limit - capped below 1
             // since reaching the limit isn't the expected way to finish.
-            const cellAreaM2 = calculateCellArea(demData, damCells);
-            const currentAreaKm2 = (totalCells * cellAreaM2) / 1000000;
+            const currentAreaKm2 = totalCells * cellAreaKm2;
             const progressFraction = Math.min(0.95, currentAreaKm2 / CONFIG.maxReservoirAreaKm2);
 
             debugLog(`Flooding: ${totalCells.toLocaleString()} cells, queue: ${queue.length}, left: ${leftSideCount}, right: ${rightSideCount}`);
@@ -477,11 +455,11 @@ function runFloodLoop(demData, damCells, visited, queue, barriers, maxWaterLevel
             if (currentAreaKm2 > CONFIG.maxReservoirAreaKm2) {
                 debugLog(`Reservoir area (${currentAreaKm2.toFixed(1)} km²) exceeds maximum (${CONFIG.maxReservoirAreaKm2} km²) - stopping`);
                 self.postMessage({
-                    error: `Computation stopped: Reservoir area reached ${currentAreaKm2.toFixed(1)} km² (limit: ${CONFIG.maxReservoirAreaKm2} km²). ` +
-                           `This may indicate very flat terrain, a large valley, or incorrect dam placement. ` +
-                           `Solutions: (1) Raise the dam crest elevation to reduce flooded area, ` +
-                           `(2) Place the dam in a narrower section of the valley, or ` +
-                           `(3) If this is a genuinely large valley, increase maxReservoirAreaKm2 in config.js.`
+                    error: `Computation stopped: the lake reached ${currentAreaKm2.toFixed(0)} km² (limit: ${CONFIG.maxReservoirAreaKm2} km²). ` +
+                           `The terrain may be very flat, or the dam may not close the valley. ` +
+                           `Solutions: (1) place both ends of the dam lower on the slopes, which lowers the water level, ` +
+                           `(2) move the dam to a narrower section of the valley, or ` +
+                           `(3) if the valley really is that large, increase maxReservoirAreaKm2 in config.js.`
                 });
                 return null;
             }
@@ -519,28 +497,28 @@ function runFloodLoop(demData, damCells, visited, queue, barriers, maxWaterLevel
 
             // If one side is stagnant (confined) and other is still growing (runaway),
             // select the stagnant side as upstream reservoir and stop
-            if (leftStagnant >= 3 && rightGrowing) {
+            if (!downstream && leftStagnant >= 3 && rightGrowing) {
                 debugLog(`Left side stagnant (growth: ${leftGrowth}, ${(leftGrowthRate*100).toFixed(1)}%) vs right growing (${rightGrowth}, ${(rightGrowthRate*100).toFixed(1)}%) - selecting left as upstream`);
-                return { flooded: buildSideSet(visited, CELL_STATE.LEFT_SIDE), barriers };
+                return finish(buildSideSet(visited, LEFT_SIDE));
             }
-            if (rightStagnant >= 3 && leftGrowing) {
+            if (!downstream && rightStagnant >= 3 && leftGrowing) {
                 debugLog(`Right side stagnant (growth: ${rightGrowth}, ${(rightGrowthRate*100).toFixed(1)}%) vs left growing (${leftGrowth}, ${(leftGrowthRate*100).toFixed(1)}%) - selecting right as upstream`);
-                return { flooded: buildSideSet(visited, CELL_STATE.RIGHT_SIDE), barriers };
+                return finish(buildSideSet(visited, RIGHT_SIDE));
             }
 
             // If both sides are stagnant, we're done - return the smaller (upstream) side
-            if (leftStagnant >= 3 && rightStagnant >= 3) {
+            if (!downstream && leftStagnant >= 3 && rightStagnant >= 3) {
                 const upstream = leftSideCount < rightSideCount ? CELL_STATE.LEFT_SIDE : CELL_STATE.RIGHT_SIDE;
                 const upstreamSet = buildSideSet(visited, upstream);
                 debugLog(`Both sides stagnant - selecting smaller side (${upstreamSet.size} cells) as upstream`);
-                return { flooded: upstreamSet, barriers };
+                return finish(upstreamSet);
             }
 
             lastLeftSize = leftSideCount;
             lastRightSize = rightSideCount;
 
             // Check if approaching edge - request expansion if needed
-            const edgeInfo = isApproachingEdgeFromCounters(leftSideCount + rightSideCount, width, height, visited);
+            const edgeInfo = isApproachingEdgeFromCounters(leftSideCount + rightSideCount, width, height, visited, downstream);
             if (edgeInfo) {
                 debugLog(`Flooding approaching DEM edge (left: ${leftSideCount}, right: ${rightSideCount}) - requesting expansion`);
 
@@ -564,6 +542,10 @@ function runFloodLoop(demData, damCells, visited, queue, barriers, maxWaterLevel
                     lastRightSize: lastRightSize,
                     leftStagnant: leftStagnant,
                     rightStagnant: rightStagnant,
+                    leftBelowFoot: leftBelowFoot,
+                    rightBelowFoot: rightBelowFoot,
+                    downstream: downstream,
+                    dam: dam,
                     iterations: iterations,
                     oldDemData: {
                         width: width,
@@ -588,6 +570,8 @@ function runFloodLoop(demData, damCells, visited, queue, barriers, maxWaterLevel
         }
 
         const cell = queue.shift();
+        const parentState = visited[cell];
+        if (parentState === downstream) continue; // Known downstream water: no need to follow it
 
         // Get neighbors
         const neighbors = getNeighbors(cell, width, height);
@@ -609,16 +593,10 @@ function runFloodLoop(demData, damCells, visited, queue, barriers, maxWaterLevel
 
             // If already flooded, check for merge (opposite sides touching)
             if (neighborState !== CELL_STATE.NOT_FLOODED) {
-                if (neighborState !== visited[cell]) {
+                if (neighborState !== parentState) {
                     // Opposite sides have merged - invalid dam placement!
-                    debugLog(`ERROR: Sides merged at cell ${neighbor} (state ${visited[cell]} → ${neighborState})`);
-                    self.postMessage({
-                        error: 'Invalid dam placement: Water is flowing around both ends of the dam, making it ineffective. ' +
-                               'The upstream and downstream sides have merged. Solutions: ' +
-                               '(1) Place the dam in a narrower section of the valley, or ' +
-                               '(2) Extend the dam further to reach solid valley walls on both sides, or ' +
-                               '(3) Raise the dam crest elevation to reduce the flooded area.'
-                    });
+                    debugLog(`ERROR: Sides merged at cell ${neighbor} (state ${parentState} → ${neighborState})`);
+                    self.postMessage({ error: LEAK_MESSAGE });
                     return null;
                 }
                 continue;  // Already processed with same state
@@ -626,21 +604,46 @@ function runFloodLoop(demData, damCells, visited, queue, barriers, maxWaterLevel
 
             // Propagate parent's state (no geometry calculation!)
             // This solves the infinite dam problem - state follows water flow, not infinite line
-            const parentState = visited[cell];
             visited[neighbor] = parentState;
-            if (parentState === CELL_STATE.LEFT_SIDE) leftSideCount++;
+            if (parentState === LEFT_SIDE) leftSideCount++;
             else rightSideCount++;
             queue.push(neighbor);
+
+            if (neighborElev < belowFootLevel) {
+                if (parentState === LEFT_SIDE) leftBelowFoot++;
+                else rightBelowFoot++;
+            }
         }
+
+        if (!downstream) {
+            // The 10x ratio leaves the question open while both sides find low ground
+            if (leftBelowFoot >= CONFIG.downstreamCells && leftBelowFoot > 10 * rightBelowFoot) downstream = LEFT_SIDE;
+            else if (rightBelowFoot >= CONFIG.downstreamCells && rightBelowFoot > 10 * leftBelowFoot) downstream = RIGHT_SIDE;
+            if (downstream) {
+                debugLog(`${downstream === LEFT_SIDE ? 'Left' : 'Right'} side runs below the foot of the dam (${dam.foot.toFixed(1)}m) - it is downstream`);
+            }
+        } else if ((downstream === LEFT_SIDE ? rightBelowFoot : leftBelowFoot) > leakCells) {
+            // The retained side found a way down too. A closed basin (open-pit mine,
+            // karst depression) can also lie below the foot, hence the generous area.
+            debugLog(`ERROR: retained side floods over ${CONFIG.leakAreaKm2} km² below the foot of the dam`);
+            self.postMessage({ error: LEAK_MESSAGE });
+            return null;
+        }
+    }
+
+    if (queue.length > 0) {
+        debugLog(`ERROR: Reached iteration limit - left: ${leftSideCount}, right: ${rightSideCount}`);
+        self.postMessage({ error: `Computation stopped after ${CONFIG.maxIterations.toLocaleString()} steps, before the lake was full.` });
+        return null;
+    }
+
+    if (downstream) {
+        return finish(buildSideSet(visited, downstream === LEFT_SIDE ? RIGHT_SIDE : LEFT_SIDE));
     }
 
     // Build final side sets from visited array (only once at termination)
     const leftSide = buildSideSet(visited, CELL_STATE.LEFT_SIDE);
     const rightSide = buildSideSet(visited, CELL_STATE.RIGHT_SIDE);
-
-    if (iterations >= CONFIG.maxIterations) {
-        debugLog(`WARNING: Reached iteration limit - left: ${leftSide.size}, right: ${rightSide.size}`);
-    }
 
     debugLog(`Flooding complete - left: ${leftSide.size}, right: ${rightSide.size}`);
 
@@ -657,51 +660,75 @@ function runFloodLoop(demData, damCells, visited, queue, barriers, maxWaterLevel
     } else {
         // One side clearly dominant: select smaller as upstream, reject larger as downstream
         flooded = leftSide.size < rightSide.size ? leftSide : rightSide;
-        const downstream = leftSide.size < rightSide.size ? rightSide : leftSide;
+        const rejected = leftSide.size < rightSide.size ? rightSide : leftSide;
         selectedName = leftSide.size < rightSide.size ? "left (confined)" : "right (confined)";
         debugLog(`One-sided valley (ratio ${sizeRatio.toFixed(1)}x) - selecting ${selectedName}`);
-        debugLog(`Rejected ${downstream.size} cells from larger side`);
+        debugLog(`Rejected ${rejected.size} cells from larger side`);
     }
 
     debugLog(`Final reservoir: ${flooded.size} cells from ${selectedName}`);
 
-    return { flooded, barriers };
+    return finish(flooded);
 }
 
 /**
- * Find seed cells - adjacent to middle of dam on both sides
- * "Seeding can be anywhere - but the middle of the dam on both sides is good"
+ * Find seed cells: the lowest ground against the dam, one cell on each side.
+ *
+ * One seed per side is enough, since water spreads from there. Seeding the lowest
+ * point rather than the middle of the line matters twice: the middle may stand on
+ * a knoll, or on a river running along the line, with no lower neighbour on one
+ * side; and higher seeds could start in a gully that the dam doesn't close.
  */
-function findValleyFloorSeeds(damCells, barriers, data, width, height, damLevel) {
-    // Find middle point of original dam (not extended barrier)
-    const midIndex = Math.floor(damCells.length / 2);
-    const middleCell = damCells[midIndex];
-    const midX = middleCell % width;
-    const midY = Math.floor(middleCell / width);
+function findValleyFloorSeeds(damCells, barriers, data, width, height, maxWaterLevel) {
+    const x1 = damCells[0] % width;
+    const y1 = Math.floor(damCells[0] / width);
+    const lastCell = damCells[damCells.length - 1];
+    const damX = lastCell % width - x1;
+    const damY = Math.floor(lastCell / width) - y1;
+    const damLength = Math.hypot(damX, damY);
+    if (damLength === 0) return [];
 
-    debugLog(`Seeding from middle of dam at cell (${midX}, ${midY})`);
+    let left = null;
+    let right = null;
 
-    // Get all neighbors of the middle dam cell
-    const neighbors = getNeighbors(middleCell, width, height);
-    const seeds = [];
+    for (let damCell of damCells) {
+        const cx = damCell % width;
+        const cy = Math.floor(damCell / width);
 
-    for (let neighbor of neighbors) {
-        // Skip if it's part of the barrier
-        if (barriers.has(neighbor)) continue;
+        for (let y = Math.max(0, cy - 2); y <= Math.min(height - 1, cy + 2); y++) {
+            for (let x = Math.max(0, cx - 2); x <= Math.min(width - 1, cx + 2); x++) {
+                const cell = y * width + x;
+                const elevation = data[cell];
+                if (elevation <= CONFIG.noDataValue || elevation >= maxWaterLevel || barriers.has(cell)) continue;
 
-        const elevation = data[neighbor];
+                // Signed distance to the dam line, in cells. Within one cell the side is
+                // ambiguous because of rounding, beyond two the cell isn't against the dam.
+                const distance = (damX * (y - y1) - damY * (x - x1)) / damLength;
+                if (Math.abs(distance) < 1 || Math.abs(distance) > 2.3) continue;
 
-        // Skip no-data cells
-        if (elevation <= CONFIG.noDataValue) continue;
-
-        // Seed if below dam level (can be flooded)
-        if (elevation < damLevel) {
-            seeds.push(neighbor);
+                if (distance > 0) {
+                    if (left === null || elevation < data[left]) left = cell;
+                } else if (right === null || elevation < data[right]) {
+                    right = cell;
+                }
+            }
         }
     }
 
-    debugLog(`Found ${seeds.length} seed cells adjacent to dam middle`);
+    const seeds = [left, right].filter(cell => cell !== null);
+    debugLog(`Seeding at ${seeds.map(cell => `(${cell % width}, ${Math.floor(cell / width)}) ${data[cell].toFixed(1)}m`).join(' and ') || 'no cell'}`);
     return seeds;
+}
+
+/**
+ * Lowest valid elevation among cells
+ */
+function lowestElevation(cells, data) {
+    let lowest = Infinity;
+    for (let cell of cells) {
+        if (data[cell] > CONFIG.noDataValue && data[cell] < lowest) lowest = data[cell];
+    }
+    return lowest;
 }
 
 /**
@@ -747,7 +774,7 @@ function extendDamToMountainside(damCells, data, width, height) {
     if (damCells.length < 2) {
         debugLog('Dam too short to extend');
         const barriers = createDamBarrier(damCells, width, height);
-        return { barriers, damLevel: data[damCells[0]] };
+        return { barriers, damLevel: data[damCells[0]], extensionCells: 0 };
     }
 
     // Start with thickened dam barrier
@@ -767,7 +794,7 @@ function extendDamToMountainside(damCells, data, width, height) {
 
     if (len === 0) {
         debugLog('Dam has zero length');
-        return { barriers, damLevel: Math.max(data[firstCell], data[lastCell]) };
+        return { barriers, damLevel: Math.max(data[firstCell], data[lastCell]), extensionCells: 0 };
     }
 
     // Normalized direction vector
@@ -827,7 +854,7 @@ function extendDamToMountainside(damCells, data, width, height) {
 
     debugLog(`Dam extended: +${extCount} cells from lower endpoint (total ${barriers.size} barrier cells)`);
 
-    return { barriers, damLevel };
+    return { barriers, damLevel, extensionCells: extCount };
 }
 
 
@@ -848,10 +875,6 @@ function getNeighbors(cell, width, height) {
 }
 
 /**
- * Check if flooding is approaching DEM edge
- * Returns true if any flooded cells are within threshold distance of edge
- */
-/**
  * Build a Set of cell indices matching a given state in the visited array.
  * Only used at termination/exit paths, not in the hot loop.
  */
@@ -865,9 +888,9 @@ function buildSideSet(visited, state) {
 
 /**
  * Check if flooding is approaching DEM edges by scanning the visited array directly.
- * Avoids building an intermediate Set of flooded cells.
+ * Avoids building an intermediate Set of flooded cells. Known downstream water is ignored.
  */
-function isApproachingEdgeFromCounters(totalCells, width, height, visited) {
+function isApproachingEdgeFromCounters(totalCells, width, height, visited, downstream) {
     if (totalCells === 0) return null;
 
     const threshold = CONFIG.edgeProximityThreshold;
@@ -875,7 +898,7 @@ function isApproachingEdgeFromCounters(totalCells, width, height, visited) {
 
     for (let i = 0; i < visited.length; i++) {
         const state = visited[i];
-        if (state !== CELL_STATE.LEFT_SIDE && state !== CELL_STATE.RIGHT_SIDE) continue;
+        if ((state !== CELL_STATE.LEFT_SIDE && state !== CELL_STATE.RIGHT_SIDE) || state === downstream) continue;
 
         const x = i % width;
         const y = (i - x) / width;

@@ -12,6 +12,7 @@ const browserGlobals = {
     URLSearchParams: 'readonly',
     localStorage: 'readonly',
     indexedDB: 'readonly',
+    IDBKeyRange: 'readonly',
     IDBRequest: 'readonly',
     Image: 'readonly',
     Worker: 'readonly',
@@ -38,6 +39,7 @@ const workerGlobals = {
 
 const nodeGlobals = {
     process: 'readonly',
+    Buffer: 'readonly',
     console: 'readonly',
     globalThis: 'readonly',
     URLSearchParams: 'readonly'
@@ -83,10 +85,24 @@ export default [
             globals: {
                 ...browserGlobals,
                 maplibregl: 'readonly',
-                turf: 'readonly'
+                turf: 'readonly',
+                FieldLayer: 'readonly'
             }
         },
         rules: baseRules
+    },
+    // Isosmfar: renderer, loaded before app.js which uses its globals
+    {
+        files: ['Isosmfar/field-layer.js'],
+        languageOptions: {
+            ecmaVersion: 2022,
+            sourceType: 'script',
+            globals: {
+                ...browserGlobals,
+                turf: 'readonly'
+            }
+        },
+        rules: { ...baseRules, 'no-unused-vars': ['warn', { args: 'none', varsIgnorePattern: '^(_|FieldLayer$)' }] }
     },
     // Isosmfar: Voronoi Web Worker
     {
@@ -103,9 +119,9 @@ export default [
         },
         rules: baseRules
     },
-    // Tests (both apps) and this config file: Node + ESM
+    // Tests (both apps), validation script and this config file: Node + ESM
     {
-        files: ['**/test/**/*.js', 'eslint.config.js'],
+        files: ['**/test/**/*.js', '**/validation/*.mjs', 'eslint.config.js'],
         languageOptions: {
             ecmaVersion: 2022,
             sourceType: 'module',
