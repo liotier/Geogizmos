@@ -19,8 +19,6 @@ const CONFIG = {
     RETRY_DELAYS: [1000, 2000, 4000], // Exponential backoff in ms
 
     // WebGL Configuration (optimized for mobile to prevent context loss)
-    MAX_FEATURES: isMobile ? 1000 : 5000,
-    TEXTURE_SIZE: isMobile ? 64 : 128,
     WEBGL_CONTEXT_OPTIONS: {
         alpha: true,
         antialias: !isMobile, // Disable antialiasing on mobile to save memory
@@ -44,9 +42,6 @@ const CONFIG = {
     ERROR_MESSAGE_TIMEOUT_MS: 9000, // Errors stay up longer, especially valuable on mobile
     STATUS_HIDE_DELAY_MS: 1000,
     SLIDER_THROTTLE_MS: 16, // ~60fps
-
-    // Color Interpolation
-    PALETTE_INTERPOLATION_STEPS: 17,
 
     // Local Storage Keys
     STORAGE_PREFIX: 'isosmfar_',
@@ -546,8 +541,6 @@ class IsosmfarApp {
             // Show mobile optimization info
             if (isMobile) {
                 console.log('Mobile device detected - using optimized settings:');
-                console.log(`- Max features: ${CONFIG.MAX_FEATURES} (reduced from 5000)`);
-                console.log(`- Texture size: ${CONFIG.TEXTURE_SIZE}x${CONFIG.TEXTURE_SIZE} (reduced from 128x128)`);
                 console.log('- Antialiasing disabled');
                 console.log('Tip: Use smaller areas or simpler queries to avoid memory issues');
             }
@@ -1004,14 +997,18 @@ class IsosmfarApp {
         canvas.addEventListener('webglcontextlost', (event) => {
             event.preventDefault();
             console.error('WebGL context lost!');
-            this.showMessage('WebGL context lost - this can happen on mobile due to memory constraints. Try reloading.', 'error');
-            this.showStatus('❌ WebGL context lost - try reloading');
+            this.gradientFieldLayer = null;
+            this.showStatus('❌ WebGL context lost - try reloading if the map does not come back');
         }, false);
 
-        canvas.addEventListener('webglcontextrestored', () => {
+        // MapLibre rebuilds its own layers after a context loss, but not custom ones
+        this.map.on('webglcontextrestored', () => {
             console.log('WebGL context restored');
-            this.showStatus('WebGL context restored');
-        }, false);
+            this.map.once('style.load', () => {
+                if (this.lastResults) this.renderResults(this.lastResults.features, this.lastResults.boundary);
+                this.hideStatus();
+            });
+        });
 
         this.map.addControl(new maplibregl.NavigationControl());
 
@@ -1295,15 +1292,21 @@ class IsosmfarApp {
         }, CONFIG.VORONOI_UPDATE_DEBOUNCE_MS);
     }
 
+    getFieldSettings() {
+        return {
+            mode: this.visualizationMode,
+            radiusKm: this.maxDistanceKm,
+            opacity: this.transparency,
+            idwPower: this.idwPower,
+            heatBandwidth: this.heatBandwidth,
+            palette: this.interpolatedPalettes[this.currentPalette]
+        };
+    }
+
     updateVisualization() {
         if (!this.gradientFieldLayer) return;
 
-        this.gradientFieldLayer.maxDistanceKm = this.maxDistanceKm;
-        this.gradientFieldLayer.transparency = this.transparency;
-        this.gradientFieldLayer.currentPalette = this.currentPalette;
-        this.gradientFieldLayer.visualizationMode = this.visualizationMode;
-        this.gradientFieldLayer.idwPower = this.idwPower;
-        this.gradientFieldLayer.heatBandwidth = this.heatBandwidth;
+        this.gradientFieldLayer.update(this.getFieldSettings());
         this.map.triggerRepaint();
     }
 
@@ -1958,8 +1961,6 @@ class IsosmfarApp {
                 density: features.length / areaSizeKm2
             });
 
-            const bounds = turf.bbox(boundary);
-
             // Store original features and boundary
             this.originalFeatures = features;
             this.areaBoundary = boundary;
@@ -1972,14 +1973,14 @@ class IsosmfarApp {
             this.voronoiGeoJSON = null;
             if (this.showVoronoiBorders) this.recomputeVoronoi();
 
+            this.lastResults = { features, boundary };
             try {
-                this.renderWebGL(features, boundary, bounds);
+                this.renderResults(features, boundary);
             } catch (renderError) {
                 console.error('WebGL rendering error:', renderError);
                 throw new Error('Failed to render map: ' + renderError.message);
             }
 
-            this.lastResults = { features, boundary, bounds };
             this.saveState();
 
             document.getElementById('export-png').disabled = false;
@@ -2209,43 +2210,6 @@ class IsosmfarApp {
     }
 
     /**
-     * Clean up WebGL resources to prevent memory leaks
-     * Deletes textures, buffers, and programs from previous visualizations
-     */
-    cleanupWebGLResources() {
-        if (!this.gradientFieldLayer || !this.gradientFieldLayer.gl) {
-            return;
-        }
-
-        const gl = this.gradientFieldLayer.gl;
-        const layer = this.gradientFieldLayer;
-
-        try {
-            // Delete textures
-            if (layer.featuresTexture) {
-                gl.deleteTexture(layer.featuresTexture);
-                layer.featuresTexture = null;
-            }
-            if (layer.paletteTexture) {
-                gl.deleteTexture(layer.paletteTexture);
-                layer.paletteTexture = null;
-            }
-            if (layer.boundaryTexture) {
-                gl.deleteTexture(layer.boundaryTexture);
-                layer.boundaryTexture = null;
-            }
-
-            // Delete shader program
-            if (layer.program) {
-                gl.deleteProgram(layer.program);
-                layer.program = null;
-            }
-        } catch (error) {
-            console.warn('Error cleaning up WebGL resources:', error);
-        }
-    }
-
-    /**
      * Clear cached data that's no longer needed
      * Helps prevent memory bloat from accumulated cache
      */
@@ -2290,9 +2254,6 @@ class IsosmfarApp {
             this.querySearchTimeout = null;
         }
 
-        // Clean up WebGL resources
-        this.cleanupWebGLResources();
-
         // Release references to large objects
         this.lastResults = null;
         this.originalFeatures = null;
@@ -2300,50 +2261,12 @@ class IsosmfarApp {
         this.areaBoundary = null;
     }
 
-    /**
-     * Uniformly sample `count` items from `features` without replacement
-     * (reservoir sampling, one pass, no bias toward Overpass result order)
-     */
-    sampleFeatures(features, count) {
-        const sample = features.slice(0, count);
-        for (let i = count; i < features.length; i++) {
-            const j = Math.floor(Math.random() * (i + 1));
-            if (j < count) {
-                sample[j] = features[i];
-            }
-        }
-        return sample;
-    }
-
-    renderWebGL(features, boundary, bounds) {
-        // Clean up existing WebGL resources before creating new ones
-        this.cleanupWebGLResources();
-
-        // The GPU field shader has a hard cap on feature count (CONFIG.MAX_FEATURES).
-        // Beyond that, use a uniform random sample rather than silently taking the
-        // first N - Overpass results are spatially biased (grouped by type/location),
-        // so truncating produces a visibly wrong field. The point layer below still
-        // renders every feature regardless of this cap.
-        let fieldFeatures = features;
-        if (features.length > CONFIG.MAX_FEATURES) {
-            fieldFeatures = this.sampleFeatures(features, CONFIG.MAX_FEATURES);
-            this.showMessage(
-                `Gradient uses a random sample of ${CONFIG.MAX_FEATURES.toLocaleString()} of ${features.length.toLocaleString()} features (all points are shown)`,
-                'info'
-            );
-        }
-
+    renderResults(features, boundary) {
         // Remove existing layers and sources
-        if (this.gradientFieldLayer) {
+        if (this.map.getLayer('gradient-field')) {
             this.map.removeLayer('gradient-field');
-            this.gradientFieldLayer = null;
         }
-        if (this.map.getLayer('boundary-outline')) {
-            this.map.removeLayer('boundary-outline');
-        }
-        if (this.map.getSource('boundary-outline')) {
-            this.map.removeSource('boundary-outline');
-        }
+        this.gradientFieldLayer = null;
         if (this.map.getLayer('voronoi-lines')) {
             this.map.removeLayer('voronoi-lines');
         }
@@ -2357,538 +2280,14 @@ class IsosmfarApp {
             this.map.removeSource('features');
         }
 
-        const interpolatedPalettes = this.interpolatedPalettes;
-        const currentPalette = this.currentPalette;
-        const visualizationMode = this.visualizationMode;
-        const idwPower = this.idwPower;
-        const heatBandwidth = this.heatBandwidth;
-
-        // Ground distance per unit of normalized Mercator distance shrinks
-        // away from the equator by cos(latitude); compute it once for this
-        // area's center latitude instead of assuming the equatorial value.
-        const centerLat = (bounds[1] + bounds[3]) / 2;
-        const kmPerMercUnit = 40075.0 * Math.cos(centerLat * Math.PI / 180);
-
-        // Process boundary for clipping
-        const boundaryCoords = [];
-        if (boundary && boundary.coordinates) {
-            let coords;
-            if (boundary.type === 'Polygon') {
-                coords = boundary.coordinates[0];
-            } else if (boundary.type === 'MultiPolygon') {
-                // For MultiPolygon, use the largest polygon
-                let maxArea = 0;
-                let largestPolygon = boundary.coordinates[0][0];
-                for (const polygon of boundary.coordinates) {
-                    const area = turf.area({ type: 'Polygon', coordinates: polygon });
-                    if (area > maxArea) {
-                        maxArea = area;
-                        largestPolygon = polygon[0];
-                    }
-                }
-                coords = largestPolygon;
-            } else {
-                coords = [];
-            }
-
-            // Simplify polygon progressively until it fits in texture
-            const maxVertices = 4096;
-            let tolerance = 0.0001;
-
-            while (coords.length > maxVertices && tolerance < 0.1) {
-                const simplified = turf.simplify(
-                    { type: 'Polygon', coordinates: [coords] },
-                    { tolerance: tolerance, highQuality: false }
-                );
-                coords = simplified.coordinates[0];
-                tolerance *= 2;
-            }
-
-            // If still too many vertices, sample evenly
-            if (coords.length > maxVertices) {
-                const step = Math.ceil(coords.length / maxVertices);
-                const sampled = [];
-                for (let i = 0; i < coords.length; i += step) {
-                    sampled.push(coords[i]);
-                }
-                // Ensure polygon is closed
-                if (sampled[sampled.length - 1] !== sampled[0]) {
-                    sampled.push(sampled[0]);
-                }
-                coords = sampled;
-            }
-
-            // Convert to Mercator
-            for (const coord of coords) {
-                const mc = maplibregl.MercatorCoordinate.fromLngLat(coord);
-                boundaryCoords.push(mc);
-            }
+        const gradientFieldLayer = new FieldLayer(features, boundary, this.getFieldSettings());
+        try {
+            this.map.addLayer(gradientFieldLayer);
+        } catch (error) {
+            this.map.removeLayer(gradientFieldLayer.id); // It would fail again at each frame
+            throw error;
         }
-
-        // Create gradient field layer
-        const gradientLayer = {
-            id: 'gradient-field',
-            type: 'custom',
-            features: fieldFeatures,
-            bounds: bounds,
-            boundaryCoords: boundaryCoords,
-            maxDistanceKm: this.maxDistanceKm,
-            transparency: this.transparency,
-            currentPalette: currentPalette,
-            visualizationMode: visualizationMode,
-            idwPower: idwPower,
-            heatBandwidth: heatBandwidth,
-            kmPerMercUnit: kmPerMercUnit,
-
-            onAdd: function(map, gl) {
-                // =========================================================
-                // WebGL VERSION DETECTION
-                // =========================================================
-                // Detect WebGL version and capabilities
-                const isWebGL2 = gl instanceof WebGL2RenderingContext;
-                this.isWebGL2 = isWebGL2;
-
-                if (isWebGL2) {
-                    console.log('Using WebGL 2.0 for enhanced performance');
-                } else {
-                    console.log('Using WebGL 1.0 with extensions');
-                    // Check for required extensions in WebGL 1
-                    const floatTextureExt = gl.getExtension('OES_texture_float');
-                    if (!floatTextureExt) {
-                        console.warn('Float textures not fully supported, performance may be reduced');
-                    }
-                }
-
-                // =========================================================
-                // SHADER DEFINITIONS
-                // =========================================================
-                const vertexShader = `
-                    attribute vec2 a_position;
-                    uniform mat4 u_matrix;
-                    varying vec2 v_pos;
-
-                    void main() {
-                        gl_Position = u_matrix * vec4(a_position.x, a_position.y, 0.0, 1.0);
-                        v_pos = a_position;
-                    }
-                `;
-
-                const fragmentShader = `
-                    precision highp float;
-
-                    uniform sampler2D u_features_texture;
-                    uniform sampler2D u_palette_texture;
-                    uniform sampler2D u_boundary_texture;
-                    uniform int u_featureCount;
-                    uniform int u_boundaryCount;
-                    uniform float u_maxDistanceKm;
-                    uniform float u_transparency;
-                    uniform float u_textureSize;
-                    uniform float u_boundaryTextureSize;
-                    uniform int u_mode; // 0=distance, 1=density, 2=idw, 3=heat
-                    uniform float u_idwPower;
-                    uniform float u_heatBandwidth;
-                    // km per unit of normalized Mercator distance at this area's
-                    // latitude (40075 * cos(lat)) - replaces a flat equator-only
-                    // constant so distances are correct away from the equator
-                    uniform float u_kmPerMercUnit;
-                    varying vec2 v_pos;
-
-                    // Point in polygon test
-                    bool pointInPolygon(vec2 point) {
-                        if (u_boundaryCount == 0) return true;
-
-                        bool inside = false;
-
-                        for (int i = 0; i < 4096; i++) {
-                            if (i >= u_boundaryCount) break;
-
-                            int j = i - 1;
-                            if (i == 0) j = u_boundaryCount - 1;
-
-                            float row_i = floor(float(i) / u_boundaryTextureSize);
-                            float col_i = mod(float(i), u_boundaryTextureSize);
-                            vec2 texCoord_i = vec2((col_i + 0.5) / u_boundaryTextureSize, (row_i + 0.5) / u_boundaryTextureSize);
-                            vec4 vertex_i = texture2D(u_boundary_texture, texCoord_i);
-
-                            float row_j = floor(float(j) / u_boundaryTextureSize);
-                            float col_j = mod(float(j), u_boundaryTextureSize);
-                            vec2 texCoord_j = vec2((col_j + 0.5) / u_boundaryTextureSize, (row_j + 0.5) / u_boundaryTextureSize);
-                            vec4 vertex_j = texture2D(u_boundary_texture, texCoord_j);
-
-                            float xi = vertex_i.x, yi = vertex_i.y;
-                            float xj = vertex_j.x, yj = vertex_j.y;
-
-                            if (((yi > point.y) != (yj > point.y)) &&
-                                (point.x < (xj - xi) * (point.y - yi) / (yj - yi) + xi)) {
-                                inside = !inside;
-                            }
-                        }
-
-                        return inside;
-                    }
-
-                    void main() {
-                        // Check if point is inside boundary
-                        if (!pointInPolygon(v_pos)) {
-                            discard;
-                        }
-
-                        // Pre-compute squared distance threshold to skip sqrt for out-of-range features
-                        float maxDistMerc = u_maxDistanceKm / u_kmPerMercUnit;
-                        float maxDistSq = maxDistMerc * maxDistMerc;
-
-                        if (u_mode == 0) {
-                            // Distance field mode - use squared distances throughout, sqrt only once at end
-                            float minDistSq = 999999.0;
-
-                            for (int i = 0; i < 5000; i++) {
-                                if (i >= u_featureCount) break;
-
-                                float row = floor(float(i) / u_textureSize);
-                                float col = mod(float(i), u_textureSize);
-                                vec2 texCoord = vec2((col + 0.5) / u_textureSize, (row + 0.5) / u_textureSize);
-
-                                vec4 featureData = texture2D(u_features_texture, texCoord);
-                                vec2 feature = featureData.xy;
-
-                                float dx = v_pos.x - feature.x;
-                                float dy = v_pos.y - feature.y;
-                                float distSq = dx * dx + dy * dy;
-
-                                minDistSq = min(minDistSq, distSq);
-                            }
-
-                            if (minDistSq >= maxDistSq) {
-                                discard;
-                            }
-
-                            float distKm = sqrt(minDistSq) * u_kmPerMercUnit;
-                            float normalized = 1.0 - (distKm / u_maxDistanceKm);
-                            vec4 color = texture2D(u_palette_texture, vec2(normalized, 0.5));
-
-                            gl_FragColor = vec4(color.rgb, u_transparency * normalized);
-
-                        } else if (u_mode == 1) {
-                            // Density field mode - skip sqrt for out-of-range features
-                            float density = 0.0;
-                            float bandwidth = u_maxDistanceKm * 0.25;
-
-                            for (int i = 0; i < 5000; i++) {
-                                if (i >= u_featureCount) break;
-
-                                float row = floor(float(i) / u_textureSize);
-                                float col = mod(float(i), u_textureSize);
-                                vec2 texCoord = vec2((col + 0.5) / u_textureSize, (row + 0.5) / u_textureSize);
-
-                                vec4 featureData = texture2D(u_features_texture, texCoord);
-                                vec2 feature = featureData.xy;
-
-                                float dx = v_pos.x - feature.x;
-                                float dy = v_pos.y - feature.y;
-                                float distSq = dx * dx + dy * dy;
-
-                                if (distSq < maxDistSq) {
-                                    float distKm = sqrt(distSq) * u_kmPerMercUnit;
-                                    float weight = exp(-2.0 * pow(distKm / bandwidth, 2.0));
-                                    density += weight;
-                                }
-                            }
-
-                            if (density < 0.001) {
-                                discard;
-                            }
-
-                            float maxDensity = 3.0;
-                            float x = density / maxDensity;
-                            float k = 4.0;
-                            float sigmoid = 1.0 / (1.0 + exp(-k * (x - 0.3)));
-                            float normalized = pow(sigmoid, 0.85);
-                            normalized = mix(density * 0.05, normalized, smoothstep(0.0, 0.1, density));
-
-                            vec4 color = texture2D(u_palette_texture, vec2(normalized, 0.5));
-                            gl_FragColor = vec4(color.rgb, u_transparency * normalized);
-
-                        } else if (u_mode == 2) {
-                            // IDW (Inverse Distance Weighting) mode - skip sqrt for out-of-range features
-                            float sumWeights = 0.0;
-                            float sumValues = 0.0;
-
-                            for (int i = 0; i < 5000; i++) {
-                                if (i >= u_featureCount) break;
-
-                                float row = floor(float(i) / u_textureSize);
-                                float col = mod(float(i), u_textureSize);
-                                vec2 texCoord = vec2((col + 0.5) / u_textureSize, (row + 0.5) / u_textureSize);
-
-                                vec4 featureData = texture2D(u_features_texture, texCoord);
-                                vec2 feature = featureData.xy;
-
-                                float dx = v_pos.x - feature.x;
-                                float dy = v_pos.y - feature.y;
-                                float distSq = dx * dx + dy * dy;
-
-                                if (distSq < maxDistSq) {
-                                    float distKm = sqrt(distSq) * u_kmPerMercUnit;
-                                    // Avoid division by zero at exact point locations
-                                    if (distKm < 0.001) distKm = 0.001;
-
-                                    float weight = 1.0 / pow(distKm, u_idwPower);
-                                    sumWeights += weight;
-                                    sumValues += weight * (1.0 - distKm / u_maxDistanceKm);
-                                }
-                            }
-
-                            if (sumWeights < 0.001) {
-                                discard;
-                            }
-
-                            float normalized = sumValues / sumWeights;
-                            vec4 color = texture2D(u_palette_texture, vec2(normalized, 0.5));
-
-                            gl_FragColor = vec4(color.rgb, u_transparency * normalized);
-
-                        } else if (u_mode == 3) {
-                            // Heat Diffusion mode (Gaussian kernel) - skip sqrt for out-of-range features
-                            float heat = 0.0;
-                            float bandwidth = u_maxDistanceKm * u_heatBandwidth;
-
-                            for (int i = 0; i < 5000; i++) {
-                                if (i >= u_featureCount) break;
-
-                                float row = floor(float(i) / u_textureSize);
-                                float col = mod(float(i), u_textureSize);
-                                vec2 texCoord = vec2((col + 0.5) / u_textureSize, (row + 0.5) / u_textureSize);
-
-                                vec4 featureData = texture2D(u_features_texture, texCoord);
-                                vec2 feature = featureData.xy;
-
-                                float dx = v_pos.x - feature.x;
-                                float dy = v_pos.y - feature.y;
-                                float distSq = dx * dx + dy * dy;
-
-                                if (distSq < maxDistSq) {
-                                    float distKm = sqrt(distSq) * u_kmPerMercUnit;
-                                    // Gaussian kernel
-                                    float gaussian = exp(-0.5 * pow(distKm / bandwidth, 2.0));
-                                    heat += gaussian;
-                                }
-                            }
-
-                            if (heat < 0.001) {
-                                discard;
-                            }
-
-                            // Normalize using sigmoid function for better visualization
-                            float maxHeat = 2.5;
-                            float x = heat / maxHeat;
-                            float k = 3.0;
-                            float sigmoid = 1.0 / (1.0 + exp(-k * (x - 0.4)));
-                            float normalized = pow(sigmoid, 0.9);
-
-                            vec4 color = texture2D(u_palette_texture, vec2(normalized, 0.5));
-                            gl_FragColor = vec4(color.rgb, u_transparency * normalized);
-                        }
-                    }
-                `;
-
-                const vs = gl.createShader(gl.VERTEX_SHADER);
-                gl.shaderSource(vs, vertexShader);
-                gl.compileShader(vs);
-                if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
-                    console.error('Vertex shader error:', gl.getShaderInfoLog(vs));
-                }
-
-                const fs = gl.createShader(gl.FRAGMENT_SHADER);
-                gl.shaderSource(fs, fragmentShader);
-                gl.compileShader(fs);
-                if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
-                    console.error('Fragment shader error:', gl.getShaderInfoLog(fs));
-                }
-
-                this.program = gl.createProgram();
-                gl.attachShader(this.program, vs);
-                gl.attachShader(this.program, fs);
-                gl.linkProgram(this.program);
-                if (!gl.getProgramParameter(this.program, gl.LINK_STATUS)) {
-                    console.error('Program link error:', gl.getProgramInfoLog(this.program));
-                }                        
-                this.gl = gl;
-                this.map = map;
-
-                // =========================================================
-                // FEATURE TEXTURE CREATION
-                // =========================================================
-                // Create texture for storing feature positions
-                // Uses configured texture size and max features limit
-                const textureSize = CONFIG.TEXTURE_SIZE;
-                this.textureSize = textureSize;
-
-                const textureData = new Float32Array(textureSize * textureSize * 4);
-                const maxFeatures = Math.min(this.features.length, CONFIG.MAX_FEATURES);
-
-                // Convert feature coordinates to Mercator projection for GPU
-                for (let i = 0; i < maxFeatures; i++) {
-                    const mc = maplibregl.MercatorCoordinate.fromLngLat([
-                        this.features[i].lon,
-                        this.features[i].lat
-                    ]);
-                    textureData[i * 4] = mc.x;
-                    textureData[i * 4 + 1] = mc.y;
-                }
-
-                // Create and configure features texture
-                this.featuresTexture = gl.createTexture();
-                gl.bindTexture(gl.TEXTURE_2D, this.featuresTexture);
-
-                // Use WebGL 2.0 internal format if available, fallback to WebGL 1.0
-                const internalFormat = isWebGL2 ? gl.RGBA32F : gl.RGBA;
-                gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, textureSize, textureSize, 0,
-                             gl.RGBA, gl.FLOAT, textureData);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-
-                // =========================================================
-                // BOUNDARY TEXTURE CREATION
-                // =========================================================
-                // Create texture for storing boundary polygon vertices
-                const boundaryTextureSize = 64;
-                this.boundaryTextureSize = boundaryTextureSize;
-
-                const boundaryTextureData = new Float32Array(boundaryTextureSize * boundaryTextureSize * 4);
-                const boundaryVertexCount = Math.min(this.boundaryCoords.length, 4096);
-
-                for (let i = 0; i < boundaryVertexCount; i++) {
-                    boundaryTextureData[i * 4] = this.boundaryCoords[i].x;
-                    boundaryTextureData[i * 4 + 1] = this.boundaryCoords[i].y;
-                }
-
-                this.boundaryTexture = gl.createTexture();
-                gl.bindTexture(gl.TEXTURE_2D, this.boundaryTexture);
-                gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, boundaryTextureSize, boundaryTextureSize, 0,
-                             gl.RGBA, gl.FLOAT, boundaryTextureData);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-
-                this.boundaryVertexCount = boundaryVertexCount;
-
-                // Create palette texture
-                this.paletteTexture = gl.createTexture();
-                this.updatePaletteTexture(gl);
-
-                // Get uniform locations
-                this.matrixLocation = gl.getUniformLocation(this.program, 'u_matrix');
-                this.featuresTextureLocation = gl.getUniformLocation(this.program, 'u_features_texture');
-                this.paletteTextureLocation = gl.getUniformLocation(this.program, 'u_palette_texture');
-                this.boundaryTextureLocation = gl.getUniformLocation(this.program, 'u_boundary_texture');
-                this.featureCountLocation = gl.getUniformLocation(this.program, 'u_featureCount');
-                this.boundaryCountLocation = gl.getUniformLocation(this.program, 'u_boundaryCount');
-                this.maxDistanceKmLocation = gl.getUniformLocation(this.program, 'u_maxDistanceKm');
-                this.transparencyLocation = gl.getUniformLocation(this.program, 'u_transparency');
-                this.textureSizeLocation = gl.getUniformLocation(this.program, 'u_textureSize');
-                this.boundaryTextureSizeLocation = gl.getUniformLocation(this.program, 'u_boundaryTextureSize');
-                this.modeLocation = gl.getUniformLocation(this.program, 'u_mode');
-                this.idwPowerLocation = gl.getUniformLocation(this.program, 'u_idwPower');
-                this.heatBandwidthLocation = gl.getUniformLocation(this.program, 'u_heatBandwidth');
-                this.kmPerMercUnitLocation = gl.getUniformLocation(this.program, 'u_kmPerMercUnit');
-                this.positionLocation = gl.getAttribLocation(this.program, 'a_position');
-
-                this.featureCount = maxFeatures;
-
-                // Pre-allocate position buffer (reused every frame)
-                this.positionBuffer = gl.createBuffer();
-                this.positions = new Float32Array(12); // 6 vertices × 2 coords
-            },
-
-            updatePaletteTexture: function(gl) {
-                const palette = interpolatedPalettes[this.currentPalette];
-                const steps = CONFIG.PALETTE_INTERPOLATION_STEPS;
-                const paletteData = new Uint8Array(steps * 4);
-
-                for (let i = 0; i < steps; i++) {
-                    const hex = palette[i];
-                    const rgb = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
-                    paletteData[i * 4] = Number.parseInt(rgb[1], 16);
-                    paletteData[i * 4 + 1] = Number.parseInt(rgb[2], 16);
-                    paletteData[i * 4 + 2] = Number.parseInt(rgb[3], 16);
-                    paletteData[i * 4 + 3] = 255;
-                }
-
-                gl.bindTexture(gl.TEXTURE_2D, this.paletteTexture);
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, steps, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, paletteData);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-            },
-
-            render: function(gl, args) {
-                const matrix = args.defaultProjectionData.mainMatrix;
-                if (this.lastPalette !== this.currentPalette) {
-                    this.updatePaletteTexture(gl);
-                    this.lastPalette = this.currentPalette;
-                }
-
-                gl.useProgram(this.program);
-
-                const [minLon, minLat, maxLon, maxLat] = this.bounds;
-                const sw = maplibregl.MercatorCoordinate.fromLngLat([minLon, minLat]);
-                const ne = maplibregl.MercatorCoordinate.fromLngLat([maxLon, maxLat]);
-
-                // Reuse pre-allocated buffer and typed array
-                const p = this.positions;
-                p[0] = sw.x; p[1] = sw.y;
-                p[2] = ne.x; p[3] = sw.y;
-                p[4] = sw.x; p[5] = ne.y;
-                p[6] = ne.x; p[7] = sw.y;
-                p[8] = ne.x; p[9] = ne.y;
-                p[10] = sw.x; p[11] = ne.y;
-
-                gl.bindBuffer(gl.ARRAY_BUFFER, this.positionBuffer);
-                gl.bufferData(gl.ARRAY_BUFFER, p, gl.DYNAMIC_DRAW);
-
-                gl.uniformMatrix4fv(this.matrixLocation, false, new Float32Array(matrix));
-
-                // Bind textures
-                gl.activeTexture(gl.TEXTURE0);
-                gl.bindTexture(gl.TEXTURE_2D, this.featuresTexture);
-                gl.uniform1i(this.featuresTextureLocation, 0);
-
-                gl.activeTexture(gl.TEXTURE1);
-                gl.bindTexture(gl.TEXTURE_2D, this.paletteTexture);
-                gl.uniform1i(this.paletteTextureLocation, 1);
-
-                gl.activeTexture(gl.TEXTURE2);
-                gl.bindTexture(gl.TEXTURE_2D, this.boundaryTexture);
-                gl.uniform1i(this.boundaryTextureLocation, 2);
-
-                gl.uniform1i(this.featureCountLocation, this.featureCount);
-                gl.uniform1i(this.boundaryCountLocation, this.boundaryVertexCount);
-                gl.uniform1f(this.maxDistanceKmLocation, this.maxDistanceKm);
-                gl.uniform1f(this.transparencyLocation, this.transparency);
-                gl.uniform1f(this.textureSizeLocation, this.textureSize);
-                gl.uniform1f(this.boundaryTextureSizeLocation, this.boundaryTextureSize);
-                gl.uniform1f(this.idwPowerLocation, this.idwPower);
-                gl.uniform1f(this.heatBandwidthLocation, this.heatBandwidth);
-                gl.uniform1f(this.kmPerMercUnitLocation, this.kmPerMercUnit);
-
-                let modeValue = 0;
-                if (this.visualizationMode === 'density') modeValue = 1;
-                else if (this.visualizationMode === 'idw') modeValue = 2;
-                else if (this.visualizationMode === 'heat') modeValue = 3;
-                gl.uniform1i(this.modeLocation, modeValue);
-
-                gl.enableVertexAttribArray(this.positionLocation);
-                gl.vertexAttribPointer(this.positionLocation, 2, gl.FLOAT, false, 0, 0);
-
-                gl.enable(gl.BLEND);
-                gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-                gl.drawArrays(gl.TRIANGLES, 0, 6);
-            }
-        };
-
-        this.gradientFieldLayer = gradientLayer;
-
-        // Add gradient layer
-        this.map.addLayer(gradientLayer);
+        this.gradientFieldLayer = gradientFieldLayer;
 
         // Add Voronoi overlay if checkbox is checked
         if (this.showVoronoiBorders) {

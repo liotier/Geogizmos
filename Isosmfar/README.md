@@ -2,7 +2,7 @@
 
 **Isosmfar** is an interactive web application for exploring **iso-distance fields** based on Openstreetmap (OSM) data. It lets you visualize how far every location in a chosen area is from features that match a query (e.g. schools, hospitals, bus stops, restaurants, etc.).
 
-The app is a static web application split across a handful of files (`index.html`, `app.js`, `styles.css`, `manifest.json`, and a small `icons/` directory) – with the notable exception of being entirely dependent and built on the whole Openstreetmap universe... Isosmfar is nothing without Openstreetmap data and services.
+The app is a static web application split across a handful of files (`index.html`, `app.js`, `field-layer.js`, `voronoi-worker.js`, `styles.css`, `manifest.json`, and a small `icons/` directory) – with the notable exception of being entirely dependent and built on the whole Openstreetmap universe... Isosmfar is nothing without Openstreetmap data and services.
 
 I love Openstreetmap !
 
@@ -45,8 +45,8 @@ I love Openstreetmap !
   - Preferences automatically saved and restored
 
 - **High-performance rendering**
-  Powered by **WebGL 2.0/1.0 shaders** for buttery-smooth 60fps interaction even with thousands of points.
-  Automatic performance optimization based on browser capabilities.
+  Powered by **WebGL 2 shaders**, whose cost depends on the ground covered by the features rather than on their number.
+  No limit on the number of features: tested with 50,000.
 
 - **Intelligent caching**
   Query results cached locally for 7 days – instant repeat visualizations without API delays.
@@ -60,12 +60,17 @@ I love Openstreetmap !
 Isosmfar showcases several sophisticated web development techniques:
 
 ### WebGL Custom Layer Implementation
-- **WebGL 2.0/1.0 adaptive rendering** with automatic capability detection
-- **GPU-accelerated distance computation** using custom vertex and fragment shaders
-- **Texture-based data storage** allowing efficient processing of up to 5,000 features
-- Features are packed into floating-point textures (RGBA32F in WebGL 2.0) for parallel GPU processing
-- Color palettes stored as 1D textures for smooth gradient interpolation
-- Graceful fallback to WebGL 1.0 with extensions when needed
+The field is drawn in two passes by [`field-layer.js`](field-layer.js):
+1. **Accumulation** - each feature draws one square covering its radius of influence, and blending combines them in an offscreen floating-point texture: the maximum for the distance field, the sum for the other modes. Pixels out of reach of a feature don't cost anything.
+2. **Color** - the triangulated area reads the result, normalizes it and applies the palette. Since it is the area's own geometry, all its islands are covered and its holes are left out, at full detail.
+
+Also of note:
+- **Great-circle distances**, exact for each pixel at any latitude: the haversine formula, rewritten for Web Mercator coordinates
+- **Relative coordinates**, because absolute ones exhaust 32-bit floats at street level
+- **Adaptive resolution** of the accumulation texture when tens of thousands of features overlap, as far as the smoothness of the field allows
+- **16-bit fallback** for the phones that can't blend 32-bit floats
+
+WebGL 2 is required ([supported by all current browsers](https://caniuse.com/webgl2)).
 
 ### Smart UI/UX Design
 - **Exponential-scale sliders** providing intuitive control across 4 orders of magnitude (10m to 100km)
@@ -79,13 +84,10 @@ Isosmfar showcases several sophisticated web development techniques:
 - **Voronoi Web Worker** – coalescing, Delaunay triangulation, and boundary clipping run in a dedicated Web Worker, keeping the UI responsive during slider adjustments
 - **O(n) spatial clustering** – grid-based bucketing with Union-Find replaces O(n³) complete-linkage for Voronoi coalescing
 - **Fast boundary clipping** – `turf.booleanWithin` skips expensive `turf.intersect` for Voronoi cells fully inside the boundary
-- **WebGL buffer reuse** – pre-allocated Float32Array and persistent GL buffer with DYNAMIC_DRAW avoid per-frame allocations
-- **Squared distance optimization** – fragment shader defers sqrt to the end, reducing per-feature cost in all four visualization modes
+- **Accumulation reuse** – changing the transparency or the palette doesn't recompute the field, only its colors
 - **Throttled rendering** at 60fps for smooth slider interactions
 - **Debounced operations** preventing excessive recomputation during user input
-- **Texture sampling** for both feature positions and color palettes
 - **Deduplication** of overlapping features to prevent redundant calculations
-- **Parallel processing** – fragment shader computes distances to all features simultaneously
 
 ### Advanced Caching & Resilience
 - **IndexedDB caching layer** storing Overpass API results for 7 days – instant reloads for repeat queries
@@ -95,7 +97,7 @@ Isosmfar showcases several sophisticated web development techniques:
 - Reduced API load while maintaining fresh data
 
 ### Robust Architecture
-- **Single-file application** (`app.js`) plus a dedicated Web Worker for Voronoi computation
+- **Three scripts**: the application (`app.js`), the rendering of the field (`field-layer.js`) and a Web Worker for Voronoi computation
 - **Centralized configuration** with named constants (no magic numbers)
 - **Promise-based async operations** for smooth API interactions
 - **Comprehensive error handling** with user-friendly error messages
@@ -106,7 +108,7 @@ Isosmfar showcases several sophisticated web development techniques:
 ## 🔧 Technology Stack
 
 - **JavaScript (ES6+)** – modern language features
-- **WebGL 2.0/1.0** – hardware-accelerated graphics rendering with adaptive capability detection
+- **WebGL 2** – hardware-accelerated graphics rendering
 - **[MapLibre GL JS](https://maplibre.org/) v5.24.0** – high-performance map display
 - **[Turf.js](https://turfjs.org/) v7.3.5** – spatial analysis and area calculations
 - **[D3-Delaunay](https://d3js.org/d3-delaunay/voronoi) v6.0.4** – Voronoi diagram generation (runs in a Web Worker)
@@ -134,9 +136,7 @@ hashes (worker `importScripts` are pinned to exact versions only, since
    Results cached for 7 days for instant future access.
 
 3. **GPU-accelerated processing**
-   Features are packed into floating-point textures and sent to the GPU.
-   Custom WebGL 2.0/1.0 shaders compute continuous distance fields in real-time.
-   Automatic selection of optimal texture format based on browser capabilities.
+   Features are sent to the GPU, whose shaders compute continuous distance fields in real-time.
 
 4. **Dynamic visualization**
    Distance field rendered as smooth gradient overlay with throttled 60fps updates.

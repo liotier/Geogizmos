@@ -85,10 +85,24 @@ export default [
             globals: {
                 ...browserGlobals,
                 maplibregl: 'readonly',
-                turf: 'readonly'
+                turf: 'readonly',
+                FieldLayer: 'readonly'
             }
         },
         rules: baseRules
+    },
+    // Isosmfar: renderer, loaded before app.js which uses its globals
+    {
+        files: ['Isosmfar/field-layer.js'],
+        languageOptions: {
+            ecmaVersion: 2022,
+            sourceType: 'script',
+            globals: {
+                ...browserGlobals,
+                turf: 'readonly'
+            }
+        },
+        rules: { ...baseRules, 'no-unused-vars': ['warn', { args: 'none', varsIgnorePattern: '^(_|FieldLayer$)' }] }
     },
     // Isosmfar: Voronoi Web Worker
     {
